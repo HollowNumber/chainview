@@ -537,6 +537,40 @@ impl Viewer {
         }
     }
 
+    /// Returns the propositions one step from the selection, in the order
+    /// the detail card lists them: the premises of each argument for it,
+    /// then the conclusions it supports. Each appears once, at its first
+    /// position. The first nine are what the number keys jump to.
+    fn jump_targets(&self) -> Vec<usize> {
+        let Some(sel) = self.selected else {
+            return Vec::new();
+        };
+        let node = &self.graph.nodes[sel];
+        let premises = node
+            .concluded_by
+            .iter()
+            .flat_map(|&c| self.graph.chains[c].premises.iter().copied());
+        let conclusions = node
+            .premise_of
+            .iter()
+            .map(|&c| self.graph.chains[c].conclusion);
+        let mut out = Vec::new();
+        for n in premises.chain(conclusions) {
+            if !out.contains(&n) {
+                out.push(n);
+            }
+        }
+        out
+    }
+
+    /// Selects and frames the `n`th (1-based) entry of
+    /// [`Viewer::jump_targets`], if there is one.
+    fn jump(&mut self, n: usize, cx: &mut Context<Self>) {
+        if let Some(&node) = self.jump_targets().get(n.wrapping_sub(1)) {
+            self.select(Some(node), true, true, cx);
+        }
+    }
+
     fn go_forward(&mut self, cx: &mut Context<Self>) {
         if let Some(target) = self.forward.pop() {
             self.back.push(self.selected);
@@ -650,6 +684,11 @@ impl Viewer {
             true
         } else if ctrl && key == "t" {
             self.toggle_theme(cx);
+            true
+        } else if let Some(n) = digit(key).filter(|_| m.alt && !ctrl) {
+            // Alt-digits work from the search field too, where plain digits
+            // are typed into the query.
+            self.jump(n, cx);
             true
         } else if ctrl && key == "g" {
             self.toggle_regions(cx);
@@ -785,6 +824,9 @@ impl Viewer {
             "down" => self.pan(0.0, -step, cx),
             "=" | "+" if ctrl => self.zoom_center(1.25, cx),
             "-" if ctrl => self.zoom_center(0.8, cx),
+            key if !ctrl && digit(key).is_some() => {
+                self.jump(digit(key).expect("checked by the guard"), cx);
+            }
             _ if ks.key_char.as_deref() == Some("?") => {
                 self.help_open = !self.help_open;
                 cx.notify();
@@ -1006,6 +1048,14 @@ fn derivation_rows(graph: &Graph, root: usize, max_depth: usize) -> Vec<TreeRow>
     rows
 }
 
+/// Returns the number keyed by `key` if it is one of `1` to `9`.
+fn digit(key: &str) -> Option<usize> {
+    match key.as_bytes() {
+        [d @ b'1'..=b'9'] => Some(usize::from(d - b'0')),
+        _ => None,
+    }
+}
+
 /// Returns `s` with its last word removed, keeping the whitespace before it,
 /// as `ctrl-w` does in a terminal.
 fn delete_word(s: &str) -> String {
@@ -1030,6 +1080,15 @@ fn format_age(d: Duration) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn digit_accepts_one_to_nine() {
+        assert_eq!(digit("1"), Some(1));
+        assert_eq!(digit("9"), Some(9));
+        assert_eq!(digit("0"), None);
+        assert_eq!(digit("12"), None);
+        assert_eq!(digit("a"), None);
+    }
 
     #[test]
     fn delete_word_keeps_preceding_space() {

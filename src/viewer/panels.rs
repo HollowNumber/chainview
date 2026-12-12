@@ -829,6 +829,15 @@ impl Viewer {
             );
         }
 
+        // Number keys jump to the first nine distinct linked propositions;
+        // each shows its key at its first occurrence in the card.
+        let targets = self.jump_targets();
+        let mut numbered = std::collections::HashSet::new();
+        let mut number = |node: usize| {
+            let n = targets.iter().position(|&t| t == node)? + 1;
+            (n <= 9 && numbered.insert(node)).then_some(n)
+        };
+
         // Every clickable row in the card needs a distinct element id.
         let mut link_id = 0usize;
         let mut next_link = || {
@@ -855,7 +864,7 @@ impl Viewer {
                 );
             }
             for &p in &chain.premises {
-                block = block.child(self.node_link(next_link(), p, theme.premise, cx));
+                block = block.child(self.node_link(next_link(), p, theme.premise, number(p), cx));
             }
             follows = follows.child(block);
         }
@@ -877,6 +886,7 @@ impl Viewer {
                 next_link(),
                 chain.conclusion,
                 theme.consequence,
+                number(chain.conclusion),
                 cx,
             ));
             if !others.is_empty() {
@@ -1057,15 +1067,19 @@ impl Viewer {
     }
 
     /// Returns a clickable row naming `node`, marked with a dot in `color`,
-    /// that selects the node when clicked.
+    /// that selects the node when clicked. A `number` from 1 to 9 is shown
+    /// as the key that jumps to the node.
     fn node_link(
         &self,
         id: (&'static str, usize),
         node: usize,
         color: gpui::Rgba,
+        number: Option<usize>,
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
+        const DIGITS: [&str; 9] = ["1", "2", "3", "4", "5", "6", "7", "8", "9"];
         let theme = self.theme;
+        let key = number.and_then(|n| DIGITS.get(n.wrapping_sub(1)).copied());
         div()
             .id(id)
             .h(px(28.0))
@@ -1089,6 +1103,7 @@ impl Viewer {
                     .text_color(theme.text)
                     .child(SharedString::from(self.graph.nodes[node].name.clone())),
             )
+            .when_some(key, |d, key| d.child(kbd(key, &theme, &self.fonts)))
     }
 
     /// Renders the shortcut card shown while nothing is selected.
@@ -1163,6 +1178,7 @@ impl Viewer {
                     .child(line(&["enter"], "Open, or frame selection"))
                     .child(line(&["esc"], "Clear search, deselect"))
                     .child(line(&["alt-left", "alt-right"], "Back, forward"))
+                    .child(line(&["1-9"], "Jump to a linked proposition"))
                     .child(line(&["ctrl-0"], "Fit whole graph"))
                     .child(line(&["ctrl-b"], "Toggle sidebar"))
                     .child(line(&["ctrl-g"], "Toggle chat regions"))
