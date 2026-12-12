@@ -2,6 +2,14 @@
 name = "chainview"
 version = "0.1.0"
 edition = "2024"
+description = "Offline, read-only viewer for LearnHarness knowledge graphs"
+readme = "README.md"
+repository = "https://github.com/HollowNumber/chainview"
+keywords = ["knowledge-graph", "viewer", "gpui", "learnharness"]
+categories = ["visualization", "gui"]
+# Builds only on a pinned nightly (see rust-toolchain.toml), so it is
+# distributed through GitHub releases rather than crates.io.
+publish = false
 
 [dependencies]
 anyhow = "1.0.105"
@@ -13,3 +21,7 @@ serde_json = "1.0.157"
 
 [profile.dev.package."*"]
 opt-level = 2
+
+[profile.release]
+lto = "thin"
+strip = true
