@@ -124,8 +124,12 @@ colors match LearnHarness.
 The theme follows the system's light or dark setting at startup: Catppuccin
 Latte for light, Frappé for dark.
 
-The selected proposition is orange, its derivation (to the depth set in the
-detail card) blue, and the conclusions it directly supports green. A path
+The detail card shows the selected proposition's derivation (what it
+follows from) and its consequence tree (what it leads to), both to the depth
+set with the stepper, and either can be copied as Markdown.
+
+The selected proposition is orange, its derivation blue, and the
+conclusions it directly supports green. A path
 between two propositions is drawn in the theme's accent color. While a
 proposition is selected, everything else is dimmed.
 

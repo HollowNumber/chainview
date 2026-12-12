@@ -167,6 +167,8 @@ pub struct Viewer {
     forward: Vec<Option<usize>>,
     highlight: Rc<Highlight>,
     tree: Vec<TreeRow>,
+    /// The consequence tree of the selection: what it leads to, and on.
+    consequences: Vec<TreeRow>,
     trace_depth: usize,
     camera: Camera,
     /// The canvas size and insets the camera was last fitted to, while it
@@ -260,6 +262,7 @@ impl Viewer {
             back: Vec::new(),
             forward: Vec::new(),
             tree: Vec::new(),
+            consequences: Vec::new(),
             trace_depth,
             camera: Camera {
                 center: [0.0, 0.0],
@@ -698,6 +701,16 @@ impl Viewer {
         self.flash(message, cx);
     }
 
+    /// Copies the selected proposition's consequence tree, to the current
+    /// depth, to the clipboard as a Markdown outline.
+    fn copy_consequences(&mut self, cx: &mut Context<Self>) {
+        if let Some(sel) = self.selected {
+            let text = export::consequences(&self.graph, sel, self.trace_depth);
+            cx.write_to_clipboard(ClipboardItem::new_string(text));
+            self.flash("Copied consequences", cx);
+        }
+    }
+
     fn toggle_regions(&mut self, cx: &mut Context<Self>) {
         self.show_regions = !self.show_regions;
         self.save_state();
@@ -752,15 +765,19 @@ impl Viewer {
         self.select(None, true, false, cx);
     }
 
-    /// Recomputes the highlight and derivation tree for the selection.
+    /// Recomputes the highlight and the derivation and consequence trees
+    /// for the selection.
     fn refresh_selection(&mut self) {
         self.highlight = Rc::new(match (&self.path, self.selected) {
             (Some((_, steps)), Some(sel)) => Highlight::path(&self.graph, sel, steps),
             _ => Highlight::compute(&self.graph, self.selected, self.trace_depth),
         });
-        self.tree = match self.selected {
-            Some(node) => derivation_rows(&self.graph, node, self.trace_depth),
-            None => Vec::new(),
+        (self.tree, self.consequences) = match self.selected {
+            Some(node) => (
+                derivation_rows(&self.graph, node, self.trace_depth),
+                consequence_rows(&self.graph, node, self.trace_depth),
+            ),
+            None => (Vec::new(), Vec::new()),
         };
     }
 
@@ -1388,6 +1405,48 @@ fn derivation_rows(graph: &Graph, root: usize, max_depth: usize) -> Vec<TreeRow>
                 if expand {
                     walk(graph, p, depth + 1, max_depth, seen, rows);
                 }
+            }
+        }
+    }
+
+    let mut seen = HashSet::from([root]);
+    let mut rows = Vec::new();
+    walk(graph, root, 0, max_depth, &mut seen, &mut rows);
+    rows
+}
+
+/// Builds the consequence tree of `root`: the conclusions of the chains it
+/// is a premise of, then theirs, for at most `max_depth` chain steps.
+///
+/// The mirror of [`derivation_rows`]: each node is expanded at most once,
+/// later occurrences are listed with `repeat` set, and the tree is cut off
+/// after [`MAX_TREE_ROWS`] rows. Every chain leads to a single conclusion,
+/// so there are no argument headings.
+fn consequence_rows(graph: &Graph, root: usize, max_depth: usize) -> Vec<TreeRow> {
+    fn walk(
+        graph: &Graph,
+        ix: usize,
+        depth: usize,
+        max_depth: usize,
+        seen: &mut HashSet<usize>,
+        rows: &mut Vec<TreeRow>,
+    ) {
+        for &c in &graph.nodes[ix].premise_of {
+            if rows.len() >= MAX_TREE_ROWS {
+                return;
+            }
+            let next = graph.chains[c].conclusion;
+            let repeat = !seen.insert(next);
+            let has_more = !graph.nodes[next].premise_of.is_empty();
+            let expand = !repeat && depth + 1 < max_depth;
+            rows.push(TreeRow::Node {
+                node: next,
+                depth,
+                repeat,
+                more: !repeat && !expand && has_more,
+            });
+            if expand {
+                walk(graph, next, depth + 1, max_depth, seen, rows);
             }
         }
     }

@@ -1051,9 +1051,29 @@ impl Viewer {
         }
         let mut tree = div().flex().flex_col();
         for (i, row) in self.tree.iter().enumerate() {
-            tree = tree.child(self.tree_row(i, row, cx));
+            tree = tree.child(self.tree_row(("tree", i), row, theme.premise, cx));
         }
         body.push(derivation.child(tree).into_any_element());
+
+        let copy = icon_button(
+            "copy-consequences",
+            Icon::Copy,
+            !self.consequences.is_empty(),
+            false,
+            &theme,
+        )
+        .size(u(24.0))
+        .tooltip(tooltip("Copy as Markdown", None, &theme, fonts))
+        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.copy_consequences(cx)));
+        let mut consequences = section("Consequences", None, Some(copy.into_any_element()), &theme);
+        if self.consequences.is_empty() {
+            consequences = consequences.child(muted("Nothing follows from it yet.", &theme));
+        }
+        let mut tree = div().flex().flex_col();
+        for (i, row) in self.consequences.iter().enumerate() {
+            tree = tree.child(self.tree_row(("consequence", i), row, theme.consequence, cx));
+        }
+        body.push(consequences.child(tree).into_any_element());
 
         Some(
             card(&theme)
@@ -1086,11 +1106,18 @@ impl Viewer {
         )
     }
 
-    /// Renders one row of the derivation tree.
+    /// Renders one row of the derivation or consequence tree, with element
+    /// id `id` and a dot in `color`.
     ///
     /// Each indentation level draws a vertical guide, so rows at the same
     /// depth line up under their parent.
-    fn tree_row(&self, i: usize, row: &TreeRow, cx: &mut Context<Self>) -> AnyElement {
+    fn tree_row(
+        &self,
+        id: (&'static str, usize),
+        row: &TreeRow,
+        color: gpui::Rgba,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let theme = self.theme;
         let guides = |depth: usize| {
             (0..depth).map(move |_| {
@@ -1127,7 +1154,7 @@ impl Viewer {
                 repeat,
                 more,
             } => div()
-                .id(("tree", i))
+                .id(id)
                 .h(u(26.0))
                 .flex()
                 .items_center()
@@ -1148,9 +1175,9 @@ impl Viewer {
                         .gap_2()
                         .child(dot(
                             if repeat {
-                                with_alpha(theme.premise, 0.45)
+                                with_alpha(color, 0.45)
                             } else {
-                                theme.premise.into()
+                                color.into()
                             },
                             7.0,
                         ))
