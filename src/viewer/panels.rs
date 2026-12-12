@@ -1371,6 +1371,10 @@ impl Viewer {
             )
             .child(
                 div()
+                    .id("help-body")
+                    .flex_shrink(1.0)
+                    .min_h_0()
+                    .overflow_y_scroll()
                     .px_4()
                     .pb_4()
                     .flex()
