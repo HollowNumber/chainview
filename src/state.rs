@@ -33,6 +33,8 @@ pub struct State {
     pub show_regions: bool,
     /// How many chain steps the derivation tree follows.
     pub trace_depth: usize,
+    /// Interface scale, 1 for the default size.
+    pub ui_scale: f32,
     /// State per graph, keyed by the graph directory's path.
     pub graphs: BTreeMap<String, GraphState>,
 }
@@ -45,6 +47,7 @@ impl Default for State {
             sidebar_width: 320.0,
             show_regions: true,
             trace_depth: 4,
+            ui_scale: 1.0,
             graphs: BTreeMap::new(),
         }
     }

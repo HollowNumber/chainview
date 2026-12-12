@@ -62,7 +62,7 @@ directory containing `data/graph`. By default chainview looks in
 `$LH_DATA_DIR`, then in the desktop app's data directory
 (`~/.config/LearnHarness/data/graph`, `%APPDATA%\LearnHarness\data\graph`).
 
-The theme (once switched), sidebar, region and depth settings, and each
+The theme (once switched), text size, sidebar, region and depth settings, and each
 graph's pins, last selection and expanded chats are remembered between runs in
 `$XDG_STATE_HOME/chainview/state.json` (by default
 `~/.local/state/chainview/state.json`; `%LOCALAPPDATA%\chainview` on
@@ -97,6 +97,7 @@ to get chat titles, which otherwise fall back to chat ids.
 | `backspace`              | back, on the canvas                           |
 | `ctrl-0`                 | fit the whole graph                           |
 | `ctrl-=` / `ctrl--`      | zoom in / out                                 |
+| `ctrl-shift-=` / `ctrl-shift--` | larger / smaller interface text; `ctrl-shift-0` resets |
 | `ctrl-b`                 | toggle the sidebar                            |
 | `ctrl-g`                 | toggle chat regions                           |
 | `ctrl-t`                 | switch between Catppuccin Frappé and Latte    |

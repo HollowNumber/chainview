@@ -50,6 +50,13 @@ use crate::ui::{Fonts, GAP};
 /// does not clash with LearnHarness chat ids, which have no `@`.
 const PINNED_ID: &str = "@pinned";
 
+/// Smallest interface scale.
+const MIN_SCALE: f32 = 0.8;
+/// Largest interface scale.
+const MAX_SCALE: f32 = 2.0;
+/// How much one key press changes the interface scale.
+const SCALE_STEP: f32 = 0.1;
+
 /// Width of the sidebar when the viewer opens, and after double-clicking
 /// its resize handle.
 const SIDEBAR_WIDTH: f32 = 320.0;
@@ -207,6 +214,8 @@ pub struct Viewer {
     state_warned: bool,
     /// Pinned nodes, in the order they were pinned.
     pins: Vec<usize>,
+    /// Interface scale, between [`MIN_SCALE`] and [`MAX_SCALE`].
+    ui_scale: f32,
 }
 
 impl Viewer {
@@ -281,7 +290,9 @@ impl Viewer {
             state_path,
             state_warned: false,
             pins: Vec::new(),
+            ui_scale: 1.0,
         };
+        viewer.ui_scale = viewer.state.ui_scale.clamp(MIN_SCALE, MAX_SCALE);
         if let Some(expanded) = &saved.expanded {
             for g in 0..viewer.group_count() {
                 viewer.collapsed[g] = !expanded.iter().any(|id| id == viewer.group_id(g));
@@ -332,6 +343,7 @@ impl Viewer {
         self.state.sidebar_width = self.sidebar_width;
         self.state.show_regions = self.show_regions;
         self.state.trace_depth = self.trace_depth;
+        self.state.ui_scale = self.ui_scale;
         let selected = self.selected.map(|n| self.graph.nodes[n].id.clone());
         let expanded: Vec<String> = (0..self.group_count())
             .filter(|&g| !self.collapsed[g])
@@ -357,22 +369,39 @@ impl Viewer {
         }
     }
 
-    /// Returns the margins of the canvas hidden behind the floating panels.
+    /// Returns the margins of the canvas hidden behind the floating panels,
+    /// in window pixels.
     fn insets(&self) -> Insets {
+        // Panel sizes are in pixels at a scale of 1 (see `ui::u`).
+        let s = self.ui_scale;
         Insets {
             left: if self.sidebar_open {
-                self.sidebar_width + GAP * 2.0
+                (self.sidebar_width + GAP * 2.0) * s
             } else {
-                GAP
+                GAP * s
             },
-            top: GAP,
+            top: GAP * s,
             right: if self.selected.is_some() {
-                DETAIL_WIDTH + GAP * 2.0
+                (DETAIL_WIDTH + GAP * 2.0) * s
             } else {
-                GAP
+                GAP * s
             },
-            bottom: STATUS_HEIGHT,
+            bottom: STATUS_HEIGHT * s,
         }
+    }
+
+    /// Changes the interface scale by `delta`, or resets it to 1 if `delta`
+    /// is `None`.
+    fn change_scale(&mut self, delta: Option<f32>, cx: &mut Context<Self>) {
+        let next = match delta {
+            // Rounded to whole steps so repeated presses land on round
+            // percentages instead of accumulating float error.
+            Some(d) => ((self.ui_scale + d) * 10.0).round() / 10.0,
+            None => 1.0,
+        };
+        self.ui_scale = next.clamp(MIN_SCALE, MAX_SCALE);
+        self.save_state();
+        self.flash(format!("Text size {:.0}%", self.ui_scale * 100.0), cx);
     }
 
     // ---- Sidebar and search ----
@@ -598,9 +627,12 @@ impl Viewer {
     /// Sets the sidebar width for the resize handle at window x-coordinate
     /// `x`, keeping at least 200 pixels of canvas visible.
     fn resize_sidebar(&mut self, x: Pixels, window: &Window, cx: &mut Context<Self>) {
-        let max = (f32::from(window.viewport_size().width) - 200.0 - GAP * 2.0)
+        // The width is kept in pixels at a scale of 1, like other panel
+        // sizes, so convert from window pixels first.
+        let s = self.ui_scale;
+        let max = ((f32::from(window.viewport_size().width) - 200.0) / s - GAP * 2.0)
             .clamp(SIDEBAR_MIN_WIDTH, SIDEBAR_MAX_WIDTH);
-        let width = (f32::from(x) - GAP).clamp(SIDEBAR_MIN_WIDTH, max);
+        let width = (f32::from(x) / s - GAP).clamp(SIDEBAR_MIN_WIDTH, max);
         if width != self.sidebar_width {
             self.sidebar_width = width;
             cx.notify();
@@ -982,6 +1014,15 @@ impl Viewer {
             // Alt-digits work from the search field too, where plain digits
             // are typed into the query.
             self.jump(n, cx);
+            true
+        } else if ctrl && m.shift && matches!(key, "=" | "+") {
+            self.change_scale(Some(SCALE_STEP), cx);
+            true
+        } else if ctrl && m.shift && matches!(key, "-" | "_") {
+            self.change_scale(Some(-SCALE_STEP), cx);
+            true
+        } else if ctrl && m.shift && matches!(key, "0" | ")") {
+            self.change_scale(None, cx);
             true
         } else if ctrl && key == "d" {
             self.toggle_pin(cx);
