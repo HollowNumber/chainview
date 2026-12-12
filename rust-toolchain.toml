@@ -1,0 +1,3 @@
+[toolchain]
+# gpui 0.3.0 uses `std::mem::DropGuard` and `str::trim_prefix`, which are not yet stable.
+channel = "nightly"
