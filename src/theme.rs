@@ -15,7 +15,8 @@
 use gpui::{Hsla, Rgba, WindowAppearance};
 
 /// Which of the built-in themes is active.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
 pub enum ThemeKind {
     /// Catppuccin Frappé, a muted dark theme.
     Frappe,

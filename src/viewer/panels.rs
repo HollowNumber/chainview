@@ -84,8 +84,7 @@ impl Viewer {
                                 if e.pressed_button == Some(MouseButton::Left) {
                                     this.resize_sidebar(e.position.x, window, cx);
                                 } else {
-                                    this.resizing = false;
-                                    cx.notify();
+                                    this.end_resize(cx);
                                 }
                             });
                         }
@@ -93,10 +92,7 @@ impl Viewer {
                     let up_view = view.clone();
                     window.on_mouse_event(move |e: &MouseUpEvent, phase, _window, cx| {
                         if phase == DispatchPhase::Capture && e.button == MouseButton::Left {
-                            let _ = up_view.update(cx, |this, cx| {
-                                this.resizing = false;
-                                cx.notify();
-                            });
+                            let _ = up_view.update(cx, |this, cx| this.end_resize(cx));
                         }
                     });
                 }
@@ -267,6 +263,7 @@ impl Viewer {
                 cx.listener(|this, e: &MouseDownEvent, _, cx| {
                     if e.click_count == 2 {
                         this.sidebar_width = SIDEBAR_WIDTH;
+                        this.save_state();
                     } else {
                         this.resizing = true;
                     }

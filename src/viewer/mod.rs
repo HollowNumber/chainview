@@ -28,6 +28,7 @@ mod panels;
 
 use std::cell::Cell;
 use std::collections::HashSet;
+use std::path::PathBuf;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
@@ -41,6 +42,7 @@ use crate::data::{Graph, PathStep};
 use crate::export;
 use crate::graph_view::{self, Camera, Highlight, Insets, Regions};
 use crate::search::{Hit, SearchIndex};
+use crate::state::{GraphState, State};
 use crate::theme::{Theme, ThemeKind};
 use crate::ui::{Fonts, GAP};
 
@@ -59,8 +61,6 @@ const TOOLBAR_HEIGHT: f32 = 38.0;
 const STATUS_HEIGHT: f32 = 44.0;
 /// Duration of the camera's glide to a new target.
 const CAMERA_ANIMATION: Duration = Duration::from_millis(220);
-/// Derivation depth shown when the viewer opens.
-const DEFAULT_TRACE_DEPTH: usize = 4;
 /// Largest derivation depth the stepper allows.
 const MAX_TRACE_DEPTH: usize = 12;
 /// Rows after which the derivation tree is cut off, to keep huge
@@ -195,14 +195,30 @@ pub struct Viewer {
     /// Whether the next proposition picked becomes the path's target
     /// instead of the selection.
     picking_path: bool,
+    /// What is remembered between runs, as last loaded or saved.
+    state: State,
+    /// Where `state` is saved, or `None` if there is nowhere to save it.
+    state_path: Option<PathBuf>,
+    /// Whether a failed save has been reported, so it is reported once.
+    state_warned: bool,
 }
 
 impl Viewer {
     /// Creates the view for `graph`, drawn with `fonts`.
     ///
-    /// The theme follows the window's light or dark appearance. The search
+    /// Settings and the graph's last selection and expanded chats are
+    /// restored from the state file (see [`State`]). Without a saved theme,
+    /// the theme follows the window's light or dark appearance. The search
     /// field starts focused, so typing immediately searches.
     pub fn new(graph: Graph, fonts: Fonts, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let state_path = State::default_path();
+        let state = state_path.as_deref().map(State::load).unwrap_or_default();
+        let saved = state.graph(&graph.dir);
+        let theme = state
+            .theme
+            .unwrap_or_else(|| ThemeKind::for_appearance(window.appearance()))
+            .theme();
+        let trace_depth = state.trace_depth.clamp(1, MAX_TRACE_DEPTH);
         let graph = Rc::new(graph);
         let mut index = SearchIndex::new(&graph);
         let hits = Rc::new(index.query(&graph, ""));
@@ -211,7 +227,7 @@ impl Viewer {
         let group_count = graph.chats.len() + 1;
         let regions = Rc::new(Regions::new(&graph));
         let mut viewer = Self {
-            highlight: Rc::new(Highlight::compute(&graph, None, DEFAULT_TRACE_DEPTH)),
+            highlight: Rc::new(Highlight::compute(&graph, None, trace_depth)),
             index,
             query: String::new(),
             replace_query: false,
@@ -229,7 +245,7 @@ impl Viewer {
             back: Vec::new(),
             forward: Vec::new(),
             tree: Vec::new(),
-            trace_depth: DEFAULT_TRACE_DEPTH,
+            trace_depth,
             camera: Camera {
                 center: [0.0, 0.0],
                 zoom: 1.0,
@@ -241,21 +257,80 @@ impl Viewer {
             hovered: None,
             search_focus,
             root_focus: cx.focus_handle(),
-            theme: ThemeKind::for_appearance(window.appearance()).theme(),
+            theme,
             fonts,
-            sidebar_open: true,
-            sidebar_width: SIDEBAR_WIDTH,
+            sidebar_open: state.sidebar_open,
+            sidebar_width: state
+                .sidebar_width
+                .clamp(SIDEBAR_MIN_WIDTH, SIDEBAR_MAX_WIDTH),
             resizing: false,
             help_open: true,
             regions,
-            show_regions: true,
+            show_regions: state.show_regions,
             flash: None,
             flash_id: 0,
             path: None,
             picking_path: false,
+            state,
+            state_path,
+            state_warned: false,
         };
+        if let Some(expanded) = &saved.expanded {
+            for g in 0..viewer.group_count() {
+                viewer.collapsed[g] = !expanded.iter().any(|id| id == viewer.group_id(g));
+            }
+        }
         viewer.rebuild_rows();
+        // Restore the selection without framing it: the first render fits
+        // the whole graph, and a glide started now would be computed for a
+        // window size not yet known.
+        let restored = saved
+            .selected
+            .and_then(|id| viewer.graph.nodes.iter().position(|n| n.id == id));
+        if let Some(node) = restored {
+            viewer.selected = Some(node);
+            viewer.refresh_selection();
+            viewer.reveal_in_list(node, None);
+        }
         viewer
+    }
+
+    /// Returns the id under which group `g` is remembered: its chat's id,
+    /// or [`GraphState::ORPHANS`].
+    fn group_id(&self, g: usize) -> &str {
+        self.graph
+            .chats
+            .get(g)
+            .map_or(GraphState::ORPHANS, |c| c.id.as_str())
+    }
+
+    /// Records the current settings, selection and expanded groups, and
+    /// writes them to the state file.
+    ///
+    /// A failed write is reported on stderr the first time only; the viewer
+    /// works the same without saved state.
+    fn save_state(&mut self) {
+        self.state.sidebar_open = self.sidebar_open;
+        self.state.sidebar_width = self.sidebar_width;
+        self.state.show_regions = self.show_regions;
+        self.state.trace_depth = self.trace_depth;
+        let selected = self.selected.map(|n| self.graph.nodes[n].id.clone());
+        let expanded: Vec<String> = (0..self.group_count())
+            .filter(|&g| !self.collapsed[g])
+            .map(|g| self.group_id(g).to_string())
+            .collect();
+        let saved = self.state.graph_mut(&self.graph.dir);
+        saved.selected = selected;
+        saved.expanded = Some(expanded);
+        let Some(path) = &self.state_path else {
+            return;
+        };
+        if let Err(e) = self.state.save(path)
+            && !self.state_warned
+        {
+            eprintln!("chainview: could not save state to {}: {e}", path.display());
+            self.state_warned = true;
+        }
     }
 
     /// Returns the margins of the canvas hidden behind the floating panels.
@@ -398,6 +473,7 @@ impl Viewer {
         }
         self.collapsed[g] = collapsed;
         self.rebuild_rows();
+        self.save_state();
         if let Some(ix) = self.rows.iter().position(|r| *r == ListRow::Group(g)) {
             self.cursor = ix;
             self.list.scroll_to_reveal_item(ix);
@@ -472,6 +548,14 @@ impl Viewer {
         if !self.sidebar_open && self.search_focus.is_focused(window) {
             window.focus(&self.root_focus, cx);
         }
+        self.save_state();
+        cx.notify();
+    }
+
+    /// Ends a drag of the sidebar's resize handle and remembers the width.
+    fn end_resize(&mut self, cx: &mut Context<Self>) {
+        self.resizing = false;
+        self.save_state();
         cx.notify();
     }
 
@@ -529,11 +613,16 @@ impl Viewer {
 
     fn toggle_regions(&mut self, cx: &mut Context<Self>) {
         self.show_regions = !self.show_regions;
+        self.save_state();
         cx.notify();
     }
 
     fn toggle_theme(&mut self, cx: &mut Context<Self>) {
         self.theme = self.theme.kind.toggled().theme();
+        // Remembered only once chosen, so until then the theme keeps
+        // following the system appearance.
+        self.state.theme = Some(self.theme.kind);
+        self.save_state();
         cx.notify();
     }
 
@@ -559,6 +648,7 @@ impl Viewer {
         self.selected = node;
         self.path = None;
         self.picking_path = false;
+        self.save_state();
         self.refresh_selection();
         self.detail_scroll.set_offset(point(px(0.0), px(0.0)));
         if let Some(node) = node {
@@ -714,6 +804,7 @@ impl Viewer {
     fn set_trace_depth(&mut self, depth: usize, cx: &mut Context<Self>) {
         self.trace_depth = depth.clamp(1, MAX_TRACE_DEPTH);
         self.refresh_selection();
+        self.save_state();
         cx.notify();
     }
 

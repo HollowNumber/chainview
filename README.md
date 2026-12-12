@@ -61,6 +61,12 @@ directory containing `data/graph`. By default chainview looks in
 `$LH_DATA_DIR`, then in the desktop app's data directory
 (`~/.config/LearnHarness/data/graph`, `%APPDATA%\LearnHarness\data\graph`).
 
+The theme (once switched), sidebar, region and depth settings, and each
+graph's last selection and expanded chats are remembered between runs in
+`$XDG_STATE_HOME/chainview/state.json` (by default
+`~/.local/state/chainview/state.json`; `%LOCALAPPDATA%\chainview` on
+Windows).
+
 `--check` prints what was loaded (propositions, chains, chats) with load,
 region and search timings, and exits.
 

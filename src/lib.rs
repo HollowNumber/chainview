@@ -16,6 +16,7 @@
 //!   clipboard.
 //! - [`graph_view`] holds the camera, the selection highlight and the canvas
 //!   painter.
+//! - [`state`] remembers settings and what was open between runs.
 //! - [`viewer`] is the window: state, input handling and the panels around
 //!   the canvas.
 //! - [`theme`], [`ui`] and [`assets`] supply the colors, shared widgets,
@@ -30,6 +31,7 @@ pub mod data;
 pub mod export;
 pub mod graph_view;
 pub mod search;
+pub mod state;
 pub mod theme;
 pub mod ui;
 pub mod viewer;
