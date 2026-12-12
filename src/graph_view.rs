@@ -23,7 +23,7 @@ use gpui::{
     Pixels, Point, TextAlign, TextRun, Window, point, px, quad, size,
 };
 
-use crate::data::Graph;
+use crate::data::{Graph, PathStep};
 use crate::theme::{Theme, with_alpha};
 
 /// The smallest zoom, in screen pixels per world unit, a camera allows.
@@ -236,6 +236,9 @@ pub enum Role {
     Premise,
     /// A conclusion the selected node directly supports.
     Consequence,
+    /// On the path from the selected node to a chosen target (see
+    /// [`Highlight::path`]).
+    Path,
 }
 
 /// The role of every node and chain relative to the current selection.
@@ -309,6 +312,32 @@ impl Highlight {
 
         Self {
             selected,
+            nodes,
+            chains,
+        }
+    }
+
+    /// Computes the roles for a path through `graph` from node `from` along
+    /// `steps`, as returned by [`Graph::shortest_path`].
+    ///
+    /// `from` gets [`Role::Selected`]; every node and chain on the path,
+    /// including the target, gets [`Role::Path`]; everything else gets
+    /// [`Role::None`] and is drawn dimmed.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `from` or any step refers to a node or chain not in
+    /// `graph`.
+    pub fn path(graph: &Graph, from: usize, steps: &[PathStep]) -> Self {
+        let mut nodes = vec![Role::None; graph.nodes.len()];
+        let mut chains = vec![Role::None; graph.chains.len()];
+        nodes[from] = Role::Selected;
+        for step in steps {
+            nodes[step.node] = Role::Path;
+            chains[step.chain] = Role::Path;
+        }
+        Self {
+            selected: Some(from),
             nodes,
             chains,
         }
@@ -1016,6 +1045,7 @@ fn paint_inner(canvas: Bounds<Pixels>, scene: &Scene, window: &mut Window, cx: &
     let mut dim = EdgeBatch::new(1.0);
     let mut premise = EdgeBatch::new(1.8);
     let mut consequence = EdgeBatch::new(1.8);
+    let mut path = EdgeBatch::new(2.6);
     let head = (r * 1.4).clamp(5.0, 10.0);
 
     // Arrowheads on unhighlighted edges are noise once nodes are small.
@@ -1026,6 +1056,7 @@ fn paint_inner(canvas: Bounds<Pixels>, scene: &Scene, window: &mut Window, cx: &
         let batch = match role {
             Role::Premise => &mut premise,
             Role::Consequence => &mut consequence,
+            Role::Path => &mut path,
             _ => &mut dim,
         };
         let target = screen[chain.conclusion];
@@ -1075,6 +1106,7 @@ fn paint_inner(canvas: Bounds<Pixels>, scene: &Scene, window: &mut Window, cx: &
     dim.paint(dim_color, window);
     premise.paint(with_alpha(theme.premise, 0.9), window);
     consequence.paint(with_alpha(theme.consequence, 0.9), window);
+    path.paint(with_alpha(theme.accent, 0.95), window);
 
     let visible = screen.iter().filter(|&&s| in_view(s)).count();
     // Thousands of quads are slow to submit, so in dense views the plain
@@ -1112,6 +1144,7 @@ fn paint_inner(canvas: Bounds<Pixels>, scene: &Scene, window: &mut Window, cx: &
             Role::Selected => (with_alpha(theme.selected, 1.0), r * 1.6),
             Role::Premise => (with_alpha(theme.premise, 1.0), r * 1.15),
             Role::Consequence => (with_alpha(theme.consequence, 1.0), r * 1.15),
+            Role::Path => (with_alpha(theme.accent, 1.0), r * 1.35),
             Role::None => (plain_color, r),
         };
         let ring = hovered == Some(ix) || hl.nodes[ix] == Role::Selected;

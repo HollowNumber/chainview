@@ -294,6 +294,30 @@ impl Viewer {
             .flex_col()
             .overflow_hidden()
             .child(header)
+            .when(self.picking_path, |d| {
+                d.child(
+                    div()
+                        .mx_3()
+                        .mb_2()
+                        .px_2p5()
+                        .py_1p5()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .rounded(px(8.0))
+                        .bg(with_alpha(theme.accent, 0.14))
+                        .text_size(TEXT_SM)
+                        .text_color(theme.text)
+                        .child(icon(Icon::Route, 14.0, theme.accent))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .child("Pick a proposition to connect to"),
+                        )
+                        .child(kbd("esc", &theme, &fonts)),
+                )
+            })
             .child(self.render_search_input(window, cx))
             .when_some(summary, |d, summary| {
                 d.child(
@@ -735,6 +759,28 @@ impl Viewer {
             .child(label("Proposition", &theme))
             .child(div().flex_1())
             .child(
+                icon_button(
+                    "connect",
+                    Icon::Route,
+                    true,
+                    self.picking_path || self.path.is_some(),
+                    &theme,
+                )
+                .tooltip(tooltip(
+                    "Connect to another proposition",
+                    Some("ctrl-r"),
+                    &theme,
+                    fonts,
+                ))
+                .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                    if this.picking_path {
+                        this.cancel_path_pick(cx);
+                    } else {
+                        this.start_path_pick(window, cx);
+                    }
+                })),
+            )
+            .child(
                 icon_button("copy", Icon::Copy, true, false, &theme)
                     .tooltip(tooltip("Copy proposition", Some("ctrl-c"), &theme, fonts))
                     .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.copy_proposition(cx))),
@@ -802,6 +848,10 @@ impl Viewer {
                 );
             }
             body.push(chips.into_any_element());
+        }
+
+        if let Some((target, steps)) = &self.path {
+            body.push(self.render_path(sel, *target, steps, cx).into_any_element());
         }
 
         if !node.aliases.is_empty() {
@@ -1098,6 +1148,80 @@ impl Viewer {
         }
     }
 
+    /// Renders the path from `from` to `target` along `steps` as a list of
+    /// propositions, each introduced by how it connects to the one before.
+    fn render_path(
+        &self,
+        from: usize,
+        target: usize,
+        steps: &[crate::data::PathStep],
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let theme = self.theme;
+        let fonts = &self.fonts;
+        let controls = div()
+            .flex()
+            .items_center()
+            .gap_1()
+            .child(
+                icon_button("copy-path", Icon::Copy, true, false, &theme)
+                    .size(px(24.0))
+                    .tooltip(tooltip("Copy as Markdown", None, &theme, fonts))
+                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.copy_path(cx))),
+            )
+            .child(
+                icon_button("clear-path", Icon::X, true, false, &theme)
+                    .size(px(24.0))
+                    .tooltip(tooltip("Hide path", Some("esc"), &theme, fonts))
+                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.clear_path(cx))),
+            );
+        let mut list =
+            inset_block(&theme).child(self.node_link(("path", 0), from, theme.selected, None, cx));
+        let mut prev = from;
+        for (i, step) in steps.iter().enumerate() {
+            let chain = &self.graph.chains[step.chain];
+            // The premises besides the one the path runs through.
+            let through = if step.supports { prev } else { step.node };
+            let others: Vec<&str> = chain
+                .premises
+                .iter()
+                .filter(|&&p| p != through)
+                .map(|&p| self.graph.nodes[p].name.as_str())
+                .collect();
+            let relation = match (step.supports, others.is_empty()) {
+                (true, true) => "supports".to_string(),
+                (true, false) => format!("with {}, supports", others.join(", ")),
+                (false, true) => "follows from".to_string(),
+                (false, false) => format!("follows from, with {}", others.join(", ")),
+            };
+            list = list
+                .child(
+                    div()
+                        .pl(px(25.0))
+                        .pr_1p5()
+                        .text_size(TEXT_XS)
+                        .text_color(theme.text_faint)
+                        .child(relation),
+                )
+                .child(self.node_link(("path", i + 1), step.node, theme.accent, None, cx));
+            prev = step.node;
+        }
+        let title = &self.graph.nodes[target].name;
+        section(
+            "Path",
+            Some(steps.len()),
+            Some(controls.into_any_element()),
+            &theme,
+        )
+        .child(
+            div()
+                .text_size(TEXT_XS)
+                .text_color(theme.text_faint)
+                .child(format!("to {title}")),
+        )
+        .child(list)
+    }
+
     /// Returns a clickable row naming `node`, marked with a dot in `color`,
     /// that selects the node when clicked. A `number` from 1 to 9 is shown
     /// as the key that jumps to the node.
@@ -1211,6 +1335,7 @@ impl Viewer {
                     .child(line(&["esc"], "Clear search, deselect"))
                     .child(line(&["alt-left", "alt-right"], "Back, forward"))
                     .child(line(&["1-9"], "Jump to a linked proposition"))
+                    .child(line(&["ctrl-r"], "Find path to another"))
                     .child(line(&["ctrl-c"], "Copy proposition"))
                     .child(line(&["ctrl-shift-c"], "Copy derivation"))
                     .child(line(&["ctrl-0"], "Fit whole graph"))

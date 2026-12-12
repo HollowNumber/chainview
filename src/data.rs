@@ -622,6 +622,114 @@ impl Graph {
             .flat_map(|&c| self.chains[c].premises.iter().copied())
             .chain(node.premise_of.iter().map(|&c| self.chains[c].conclusion))
     }
+
+    /// Returns the shortest chain of reasoning between nodes `from` and
+    /// `to`, following chains in either direction, or `None` if they are
+    /// not connected.
+    ///
+    /// The steps lead from `from` (not included) to `to` (the last step).
+    /// Each step is one chain: either the previous node is among its
+    /// premises and the step's node is its conclusion, or the other way
+    /// round. If `from` equals `to`, the path is empty. Among paths of equal
+    /// length, which one is returned is unspecified.
+    ///
+    /// This is a breadth-first search, so it takes `O(nodes + chains *
+    /// premises)` time.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `from` or `to` is not a valid index into [`Graph::nodes`].
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # use std::fs;
+    /// use chainview::data::{Graph, PathStep};
+    ///
+    /// # let dir = std::env::temp_dir().join(format!("chainview-path-doc-{}", std::process::id()));
+    /// # fs::create_dir_all(&dir)?;
+    /// # fs::write(dir.join("nodes.jsonl"), concat!(
+    /// #     r#"{"id":"n_a","name":"A","statement":"a"}"#, "\n",
+    /// #     r#"{"id":"n_b","name":"B","statement":"b"}"#, "\n",
+    /// #     r#"{"id":"n_c","name":"C","statement":"c"}"#, "\n",
+    /// #     r#"{"id":"n_d","name":"D","statement":"d"}"#, "\n",
+    /// # ))?;
+    /// # fs::write(dir.join("chains.jsonl"), concat!(
+    /// #     r#"{"id":"arg_1","premises":["n_a"],"conclusion":"n_b"}"#, "\n",
+    /// #     r#"{"id":"arg_2","premises":["n_c"],"conclusion":"n_b"}"#, "\n",
+    /// # ))?;
+    /// // A supports B, and C supports B.
+    /// let graph = Graph::load(&dir)?;
+    /// let (a, b, c, d) = (0, 1, 2, 3);
+    ///
+    /// let path = graph.shortest_path(a, c).unwrap();
+    /// assert_eq!(
+    ///     path,
+    ///     [
+    ///         PathStep { node: b, chain: 0, supports: true },
+    ///         PathStep { node: c, chain: 1, supports: false },
+    ///     ]
+    /// );
+    /// assert_eq!(graph.shortest_path(a, d), None);
+    /// # fs::remove_dir_all(&dir)?;
+    /// # Ok::<(), anyhow::Error>(())
+    /// ```
+    pub fn shortest_path(&self, from: usize, to: usize) -> Option<Vec<PathStep>> {
+        let mut came_from: Vec<Option<(usize, PathStep)>> = vec![None; self.nodes.len()];
+        let mut visited = vec![false; self.nodes.len()];
+        visited[from] = true;
+        let mut queue = std::collections::VecDeque::from([from]);
+        while let Some(u) = queue.pop_front() {
+            if u == to {
+                break;
+            }
+            let node = &self.nodes[u];
+            let forward = node.premise_of.iter().map(|&c| PathStep {
+                node: self.chains[c].conclusion,
+                chain: c,
+                supports: true,
+            });
+            let backward = node.concluded_by.iter().flat_map(|&c| {
+                self.chains[c].premises.iter().map(move |&p| PathStep {
+                    node: p,
+                    chain: c,
+                    supports: false,
+                })
+            });
+            for step in forward.chain(backward) {
+                if !visited[step.node] {
+                    visited[step.node] = true;
+                    came_from[step.node] = Some((u, step));
+                    queue.push_back(step.node);
+                }
+            }
+        }
+        if !visited[to] {
+            return None;
+        }
+        let mut steps = Vec::new();
+        let mut at = to;
+        while let Some((prev, step)) = came_from[at] {
+            steps.push(step);
+            at = prev;
+        }
+        steps.reverse();
+        Some(steps)
+    }
+}
+
+/// One step of a path through the graph, as returned by
+/// [`Graph::shortest_path`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PathStep {
+    /// Index into [`Graph::nodes`] of the node this step arrives at.
+    pub node: usize,
+    /// Index into [`Graph::chains`] of the chain the step follows.
+    pub chain: usize,
+    /// Whether the step follows the chain forward: the previous node is
+    /// one of its premises and supports `node`, its conclusion. Otherwise
+    /// the previous node is the conclusion and `node` one of its premises.
+    pub supports: bool,
 }
 
 /// Positions the nodes not marked in `placed` and returns how many there

@@ -7,7 +7,7 @@
 use std::collections::HashSet;
 use std::fmt::Write as _;
 
-use crate::data::{Graph, Node};
+use crate::data::{Graph, Node, PathStep};
 
 /// Returns `node` as one Markdown line: its name in bold, then its
 /// statement.
@@ -127,5 +127,80 @@ pub fn derivation(graph: &Graph, root: usize, max_depth: usize) -> String {
     out.push('\n');
     let mut seen = HashSet::from([root]);
     walk(graph, root, 0, 0, max_depth, &mut seen, &mut out);
+    out
+}
+
+/// Returns the path from node `from` along `steps`, as returned by
+/// [`Graph::shortest_path`], as a Markdown list.
+///
+/// The first line is `from` itself. Each step is a bullet saying how it
+/// connects to the line before: `supports` when the previous proposition is
+/// a premise of the step's, `follows from` when it is the other way round.
+/// Other premises of the same chain are named after `together with`.
+///
+/// # Panics
+///
+/// Panics if `from` or any step refers to a node or chain not in `graph`.
+///
+/// # Examples
+///
+/// ```
+/// # use std::fs;
+/// use chainview::data::Graph;
+/// use chainview::export::path;
+///
+/// # let dir = std::env::temp_dir().join(format!("chainview-export-path-{}", std::process::id()));
+/// # fs::create_dir_all(&dir)?;
+/// # fs::write(dir.join("nodes.jsonl"), concat!(
+/// #     r#"{"id":"n_a","name":"Trap","statement":"A trap enters the kernel."}"#, "\n",
+/// #     r#"{"id":"n_b","name":"Mode bit","statement":"The CPU tracks the privilege level."}"#, "\n",
+/// #     r#"{"id":"n_c","name":"Isolation","statement":"User code cannot touch kernel memory."}"#, "\n",
+/// # ))?;
+/// # fs::write(dir.join("chains.jsonl"),
+/// #     r#"{"id":"arg_1","premises":["n_a","n_b"],"conclusion":"n_c"}"#)?;
+/// let graph = Graph::load(&dir)?;
+/// let (trap, mode_bit) = (0, 1);
+/// let steps = graph.shortest_path(trap, mode_bit).unwrap();
+/// assert_eq!(
+///     path(&graph, trap, &steps),
+///     "**Trap**: A trap enters the kernel.\n\
+///      - together with **Mode bit**, supports **Isolation**: User code cannot touch kernel memory.\n\
+///      - follows from **Mode bit**, together with **Trap**: The CPU tracks the privilege level.\n"
+/// );
+/// # fs::remove_dir_all(&dir)?;
+/// # Ok::<(), anyhow::Error>(())
+/// ```
+pub fn path(graph: &Graph, from: usize, steps: &[PathStep]) -> String {
+    let mut out = proposition(&graph.nodes[from]);
+    out.push('\n');
+    let mut prev = from;
+    for step in steps {
+        let chain = &graph.chains[step.chain];
+        let node = &graph.nodes[step.node];
+        // The premises besides the one the path runs through.
+        let through = if step.supports { prev } else { step.node };
+        let others: Vec<String> = chain
+            .premises
+            .iter()
+            .filter(|&&p| p != through)
+            .map(|&p| format!("**{}**", graph.nodes[p].name))
+            .collect();
+        let line = match (step.supports, others.is_empty()) {
+            (true, true) => format!("supports **{}**", node.name),
+            (true, false) => format!(
+                "together with {}, supports **{}**",
+                others.join(", "),
+                node.name
+            ),
+            (false, true) => format!("follows from **{}**", node.name),
+            (false, false) => format!(
+                "follows from **{}**, together with {}",
+                node.name,
+                others.join(", ")
+            ),
+        };
+        let _ = writeln!(out, "- {line}: {}", node.statement);
+        prev = step.node;
+    }
     out
 }

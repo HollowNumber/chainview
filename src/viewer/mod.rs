@@ -37,7 +37,7 @@ use gpui::{
     ScrollEvent, ScrollHandle, SharedString, Window, point, px,
 };
 
-use crate::data::Graph;
+use crate::data::{Graph, PathStep};
 use crate::export;
 use crate::graph_view::{self, Camera, Highlight, Insets, Regions};
 use crate::search::{Hit, SearchIndex};
@@ -189,6 +189,12 @@ pub struct Viewer {
     flash: Option<SharedString>,
     /// Incremented for every flash, so a timer only clears its own.
     flash_id: u64,
+    /// The path from the selection to a chosen target, while one is shown:
+    /// the target and the steps leading to it.
+    path: Option<(usize, Vec<PathStep>)>,
+    /// Whether the next proposition picked becomes the path's target
+    /// instead of the selection.
+    picking_path: bool,
 }
 
 impl Viewer {
@@ -245,6 +251,8 @@ impl Viewer {
             show_regions: true,
             flash: None,
             flash_id: 0,
+            path: None,
+            picking_path: false,
         };
         viewer.rebuild_rows();
         viewer
@@ -378,6 +386,7 @@ impl Viewer {
         self.cursor = ix;
         match row {
             ListRow::Group(g) => self.set_group_collapsed(g, !self.collapsed[g], cx),
+            ListRow::Node { node, .. } if self.picking_path => self.set_path_target(node, cx),
             ListRow::Node { node, .. } => self.select(Some(node), true, true, cx),
         }
     }
@@ -548,6 +557,8 @@ impl Viewer {
             self.forward.clear();
         }
         self.selected = node;
+        self.path = None;
+        self.picking_path = false;
         self.refresh_selection();
         self.detail_scroll.set_offset(point(px(0.0), px(0.0)));
         if let Some(node) = node {
@@ -566,11 +577,10 @@ impl Viewer {
 
     /// Recomputes the highlight and derivation tree for the selection.
     fn refresh_selection(&mut self) {
-        self.highlight = Rc::new(Highlight::compute(
-            &self.graph,
-            self.selected,
-            self.trace_depth,
-        ));
+        self.highlight = Rc::new(match (&self.path, self.selected) {
+            (Some((_, steps)), Some(sel)) => Highlight::path(&self.graph, sel, steps),
+            _ => Highlight::compute(&self.graph, self.selected, self.trace_depth),
+        });
         self.tree = match self.selected {
             Some(node) => derivation_rows(&self.graph, node, self.trace_depth),
             None => Vec::new(),
@@ -615,6 +625,82 @@ impl Viewer {
     fn jump(&mut self, n: usize, cx: &mut Context<Self>) {
         if let Some(&node) = self.jump_targets().get(n.wrapping_sub(1)) {
             self.select(Some(node), true, true, cx);
+        }
+    }
+
+    /// Starts picking the target of a path from the selection: the next
+    /// proposition chosen in the sidebar or on the canvas becomes the
+    /// target. Does nothing without a selection.
+    fn start_path_pick(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.selected.is_none() {
+            return;
+        }
+        self.picking_path = true;
+        self.focus_search(true, window, cx);
+    }
+
+    fn cancel_path_pick(&mut self, cx: &mut Context<Self>) {
+        self.picking_path = false;
+        cx.notify();
+    }
+
+    /// Finds and shows the path from the selection to `target`, framing it,
+    /// or reports that there is none.
+    fn set_path_target(&mut self, target: usize, cx: &mut Context<Self>) {
+        self.picking_path = false;
+        self.replace_query = true;
+        let Some(sel) = self.selected else {
+            return;
+        };
+        if target == sel {
+            cx.notify();
+            return;
+        }
+        match self.graph.shortest_path(sel, target) {
+            Some(steps) => {
+                self.path = Some((target, steps));
+                self.refresh_selection();
+                self.frame_path();
+                cx.notify();
+            }
+            None => {
+                let name = self.graph.nodes[target].name.clone();
+                self.flash(format!("No chain of reasoning connects to {name}"), cx);
+            }
+        }
+    }
+
+    /// Hides the path, returning to the selection's own highlight.
+    fn clear_path(&mut self, cx: &mut Context<Self>) {
+        self.path = None;
+        self.refresh_selection();
+        cx.notify();
+    }
+
+    /// Glides the camera to frame the selection and the whole path.
+    fn frame_path(&mut self) {
+        let (Some(sel), Some((_, steps))) = (self.selected, &self.path) else {
+            return;
+        };
+        let mut min = self.graph.nodes[sel].pos;
+        let mut max = min;
+        for step in steps {
+            let p = self.graph.nodes[step.node].pos;
+            for i in 0..2 {
+                min[i] = min[i].min(p[i]);
+                max[i] = max[i].max(p[i]);
+            }
+        }
+        let target = Camera::fit((min, max), self.last_canvas_size(), self.insets());
+        self.animate_to(target);
+    }
+
+    /// Copies the shown path to the clipboard as a Markdown list.
+    fn copy_path(&mut self, cx: &mut Context<Self>) {
+        if let (Some(sel), Some((_, steps))) = (self.selected, &self.path) {
+            let text = export::path(&self.graph, sel, steps);
+            cx.write_to_clipboard(ClipboardItem::new_string(text));
+            self.flash("Copied path", cx);
         }
     }
 
@@ -732,6 +818,13 @@ impl Viewer {
         } else if ctrl && key == "t" {
             self.toggle_theme(cx);
             true
+        } else if ctrl && key == "r" {
+            if self.picking_path {
+                self.cancel_path_pick(cx);
+            } else {
+                self.start_path_pick(window, cx);
+            }
+            true
         } else if ctrl && matches!(key, "c" | "C") && self.selected.is_some() {
             if m.shift {
                 self.copy_derivation(cx);
@@ -779,10 +872,12 @@ impl Viewer {
         let ctrl = m.control || m.platform;
         match ks.key.as_str() {
             "escape" => {
-                if self.query.is_empty() {
-                    self.focus_canvas(window, cx);
-                } else {
+                if !self.query.is_empty() {
                     self.set_query(String::new(), cx);
+                } else if self.picking_path {
+                    self.cancel_path_pick(cx);
+                } else {
+                    self.focus_canvas(window, cx);
                 }
             }
             "enter" => {
@@ -865,7 +960,15 @@ impl Viewer {
         let ctrl = m.control || m.platform;
         let step = 80.0;
         match ks.key.as_str() {
-            "escape" => self.clear_selection(cx),
+            "escape" => {
+                if self.picking_path {
+                    self.cancel_path_pick(cx);
+                } else if self.path.is_some() {
+                    self.clear_path(cx);
+                } else {
+                    self.clear_selection(cx);
+                }
+            }
             "tab" | "/" => self.focus_search(true, window, cx),
             "enter" => {
                 self.frame_selection();
@@ -934,6 +1037,7 @@ impl Viewer {
             moved: false,
         });
         if event.click_count == 2
+            && !self.picking_path
             && let Some(bounds) = self.canvas_bounds.get()
             && let Some(node) =
                 graph_view::hit_test(&self.graph, &self.camera, &bounds, event.position)
@@ -1008,7 +1112,9 @@ impl Viewer {
             && let Some(bounds) = self.canvas_bounds.get()
         {
             match graph_view::hit_test(&self.graph, &self.camera, &bounds, position) {
+                Some(node) if self.picking_path => self.set_path_target(node, cx),
                 Some(node) => self.select(Some(node), true, false, cx),
+                None if self.picking_path => self.cancel_path_pick(cx),
                 None => self.clear_selection(cx),
             }
         }
