@@ -20,6 +20,7 @@ use super::{
 };
 use crate::assets::Icon;
 use crate::graph_view::{self, Camera, Scene};
+use crate::search::{Hit, snippet};
 use crate::theme::{Theme, region_hue, with_alpha};
 use crate::ui::{
     self, GAP, TEXT_BASE, TEXT_SM, TEXT_XL, TEXT_XS, badge, card, divider, dot, icon, icon_button,
@@ -492,24 +493,46 @@ impl Viewer {
             }
             ListRow::Node { node, hit, group } => {
                 let n = &self.graph.nodes[node];
-                let ranges = hit
-                    .map(|h| self.hits[h].name_ranges.clone())
-                    .unwrap_or_default();
-                let name = StyledText::new(SharedString::from(n.name.clone())).with_highlights(
-                    ranges.into_iter().map(|r| {
-                        (
-                            r,
-                            HighlightStyle {
-                                color: Some(theme.matched.into()),
-                                font_weight: Some(FontWeight::BOLD),
-                                ..Default::default()
-                            },
-                        )
-                    }),
+                let hit = hit.map(|h| &self.hits[h]);
+                let matched = HighlightStyle {
+                    color: Some(theme.matched.into()),
+                    font_weight: Some(FontWeight::BOLD),
+                    ..Default::default()
+                };
+                let styled = |text: String, ranges: Vec<std::ops::Range<usize>>| {
+                    StyledText::new(SharedString::from(text))
+                        .with_highlights(ranges.into_iter().map(|r| (r, matched)))
+                };
+                let name = styled(
+                    n.name.clone(),
+                    hit.map(|h| h.name_ranges.clone()).unwrap_or_default(),
                 );
+                // The second line shows where the query matched: the
+                // statement, trimmed so the match is in view, or failing
+                // that the phrasing that matched, marked as such.
+                let (detail, detail_ranges) = match hit {
+                    Some(h) if !h.statement_ranges.is_empty() => {
+                        snippet(&n.statement, &h.statement_ranges, 18)
+                    }
+                    Some(Hit {
+                        alias: Some((i, ranges)),
+                        ..
+                    }) => {
+                        let prefix = "aka ";
+                        let (text, ranges) = snippet(&n.aliases[*i], ranges, 18);
+                        let shifted = ranges
+                            .into_iter()
+                            .map(|r| r.start + prefix.len()..r.end + prefix.len())
+                            .collect();
+                        (format!("{prefix}{text}"), shifted)
+                    }
+                    _ => (n.statement.clone(), Vec::new()),
+                };
+                let detail = styled(detail, detail_ranges);
+                let hit = hit.is_some();
                 // While searching, rows are not under a heading, so each one
                 // names its chat instead.
-                let chat_tag = (hit.is_some())
+                let chat_tag = hit
                     .then(|| {
                         n.chats
                             .first()
@@ -575,7 +598,7 @@ impl Viewer {
                                     .font_family(self.fonts.prose.clone())
                                     .text_size(TEXT_SM)
                                     .text_color(theme.text_faint)
-                                    .child(SharedString::from(n.statement.clone())),
+                                    .child(detail),
                             ),
                     )
                     .into_any_element()

@@ -21,6 +21,13 @@ pub struct Hit {
     /// Byte ranges of the node's name that matched the query, sorted and
     /// non-overlapping. Empty if only the statement or a phrasing matched.
     pub name_ranges: Vec<Range<usize>>,
+    /// Byte ranges of the node's statement that matched the query, like
+    /// `name_ranges`. Empty if the query does not match the statement alone.
+    pub statement_ranges: Vec<Range<usize>>,
+    /// The phrasing that matched, as an index into
+    /// [`Node::aliases`](crate::data::Node::aliases) with the matched byte
+    /// ranges, when neither the name nor the statement matched by itself.
+    pub alias: Option<(usize, Vec<Range<usize>>)>,
 }
 
 /// Prepared haystacks for every node in a graph.
@@ -29,6 +36,7 @@ pub struct Hit {
 /// queried with the same [`Graph`] it was built from.
 pub struct SearchIndex {
     names: Vec<Utf32String>,
+    statements: Vec<Utf32String>,
     full: Vec<Utf32String>,
     alphabetical: Vec<usize>,
     matcher: Matcher,
@@ -49,6 +57,11 @@ impl SearchIndex {
             .iter()
             .map(|n| Utf32String::from(n.name.as_str()))
             .collect();
+        let statements = graph
+            .nodes
+            .iter()
+            .map(|n| Utf32String::from(n.statement.as_str()))
+            .collect();
         let full = graph
             .nodes
             .iter()
@@ -68,6 +81,7 @@ impl SearchIndex {
         alphabetical.sort_by_cached_key(|&ix| graph.nodes[ix].name.to_lowercase());
         Self {
             names,
+            statements,
             full,
             alphabetical,
             matcher: Matcher::new(Config::DEFAULT),
@@ -82,7 +96,7 @@ impl SearchIndex {
     /// unless the query contains an uppercase letter. A match in a node's
     /// name scores 1.5 times a match in its statement or phrasings. Ties are
     /// broken in favor of shorter names. At most [`MAX_HITS`] hits are
-    /// returned.
+    /// returned. Each hit records where the query matched, for highlighting.
     ///
     /// A blank `query` instead returns every node, sorted case-insensitively
     /// by name, with no limit.
@@ -109,10 +123,11 @@ impl SearchIndex {
     /// assert_eq!(hits.len(), 1);
     /// assert_eq!(graph.nodes[hits[0].node].name, "Page table");
     ///
-    /// // A statement-only match is found, but highlights nothing in the name.
+    /// // A statement-only match is found, and highlighted in the statement.
     /// let hits = index.query(&graph, "kernel");
     /// assert_eq!(graph.nodes[hits[0].node].name, "Interrupt");
     /// assert!(hits[0].name_ranges.is_empty());
+    /// assert_eq!(hits[0].statement_ranges, [21..27]);
     ///
     /// // A blank query lists everything alphabetically.
     /// let names: Vec<_> = index.query(&graph, " ").iter().map(|h| &graph.nodes[h.node].name).collect();
@@ -128,6 +143,8 @@ impl SearchIndex {
                 .map(|&node| Hit {
                     node,
                     name_ranges: Vec::new(),
+                    statement_ranges: Vec::new(),
+                    alias: None,
                 })
                 .collect();
         }
@@ -156,23 +173,109 @@ impl SearchIndex {
         scored
             .into_iter()
             .map(|(_, node)| {
-                self.indices.clear();
-                let name_ranges = if pattern
-                    .indices(
-                        self.names[node].slice(..),
-                        &mut self.matcher,
-                        &mut self.indices,
-                    )
-                    .is_some()
-                {
-                    char_indices_to_ranges(&graph.nodes[node].name, &mut self.indices)
+                let n = &graph.nodes[node];
+                let (m, ix) = (&mut self.matcher, &mut self.indices);
+                let name_ranges =
+                    match_ranges(&pattern, self.names[node].slice(..), &n.name, m, ix);
+                let statement_ranges = match_ranges(
+                    &pattern,
+                    self.statements[node].slice(..),
+                    &n.statement,
+                    m,
+                    ix,
+                );
+                // Phrasings are only searched for display when nothing else
+                // explains the hit, which keeps this to the rare case where
+                // a synonym is what the user typed.
+                let alias = if name_ranges.is_empty() && statement_ranges.is_empty() {
+                    n.aliases.iter().enumerate().find_map(|(i, a)| {
+                        let haystack = Utf32String::from(a.as_str());
+                        let r = match_ranges(&pattern, haystack.slice(..), a, m, ix);
+                        (!r.is_empty()).then_some((i, r))
+                    })
                 } else {
-                    Vec::new()
+                    None
                 };
-                Hit { node, name_ranges }
+                Hit {
+                    node,
+                    name_ranges,
+                    statement_ranges,
+                    alias,
+                }
             })
             .collect()
     }
+}
+
+/// Returns the byte ranges of `text` where `pattern` matches its prepared
+/// form `haystack`, or an empty vector if it does not match. `indices` is
+/// scratch space, cleared first.
+fn match_ranges(
+    pattern: &Pattern,
+    haystack: nucleo_matcher::Utf32Str<'_>,
+    text: &str,
+    matcher: &mut Matcher,
+    indices: &mut Vec<u32>,
+) -> Vec<Range<usize>> {
+    indices.clear();
+    if pattern.indices(haystack, matcher, indices).is_some() {
+        char_indices_to_ranges(text, indices)
+    } else {
+        Vec::new()
+    }
+}
+
+/// Returns `text` trimmed so the first of `ranges` stays visible in a
+/// one-line preview, with `ranges` shifted to match.
+///
+/// If the first match starts more than `lead` characters in, the text is
+/// cut at a word boundary shortly before it and prefixed with an ellipsis
+/// (`\u{2026}`). Otherwise `text` is returned whole. The end is left for the
+/// caller to truncate.
+///
+/// # Examples
+///
+/// ```
+/// use chainview::search::snippet;
+///
+/// let text = "A trap hands control to the kernel at a fixed entry point";
+/// let start = text.find("kernel").unwrap();
+/// let (s, r) = snippet(text, &[start..start + 6], 12);
+/// assert_eq!(s, "\u{2026}to the kernel at a fixed entry point");
+/// assert_eq!(&s[r[0].clone()], "kernel");
+///
+/// // A match near the start needs no trimming.
+/// let (s, r) = snippet(text, &[2..6], 12);
+/// assert_eq!((s.as_str(), r), (text, vec![2..6]));
+/// ```
+pub fn snippet(text: &str, ranges: &[Range<usize>], lead: usize) -> (String, Vec<Range<usize>>) {
+    let Some(first) = ranges.first() else {
+        return (text.to_string(), Vec::new());
+    };
+    let chars_before = text[..first.start].chars().count();
+    if chars_before <= lead {
+        return (text.to_string(), ranges.to_vec());
+    }
+    // Back up `lead` characters from the match, then forward to the next
+    // word start, so the preview does not open mid-word.
+    let back = text[..first.start]
+        .char_indices()
+        .nth(chars_before - lead)
+        .map_or(0, |(i, _)| i);
+    let cut = text[back..first.start]
+        .find(char::is_whitespace)
+        .map_or(back, |i| back + i + 1);
+    let ellipsis = "\u{2026}";
+    let shift = |r: &Range<usize>| r.start - cut + ellipsis.len()..r.end - cut + ellipsis.len();
+    let out = format!("{ellipsis}{}", &text[cut..]);
+    (
+        out,
+        ranges
+            .iter()
+            .filter(|r| r.start >= cut)
+            .map(shift)
+            .collect(),
+    )
 }
 
 /// Converts the char indices nucleo reports for a match into byte ranges of
