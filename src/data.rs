@@ -1,13 +1,27 @@
-//! Loading of LearnHarness graph ledgers into an index-based, immutable graph.
+//! Loading of LearnHarness graph ledgers into an immutable, index-based graph.
 //!
-//! The ledgers live in a `graph` directory:
+//! LearnHarness stores its knowledge graph as append-only ledgers in a
+//! `graph` directory. A proposition (a *node*) or a reasoning step (a
+//! *chain*) may be asserted many times as new chats add evidence, so loading
+//! is mostly merging:
 //!
-//! - `nodes.jsonl`: one line per node assertion. The first line for an id
-//!   defines its name and statement; later lines add phrasings.
-//! - `chains.jsonl`: one line per chain assertion, merged by
-//!   (sorted premises, conclusion). The first line's id wins.
-//! - `positions.json`: resting layout positions keyed by node id, including
-//!   the `arg_` junctions of multi-premise chains.
+//! - `nodes.jsonl` has one line per node assertion. The first line for an id
+//!   defines its name and statement; later lines for the same id contribute
+//!   further phrasings and the chats they came from.
+//! - `chains.jsonl` has one line per chain assertion. Lines are merged by
+//!   their (sorted premises, conclusion) pair, and the first line's id wins.
+//! - `positions.json` holds the layout LearnHarness last settled on, keyed by
+//!   node id. Multi-premise chains also have an entry, keyed by chain id, for
+//!   the junction where their premise lines meet.
+//!
+//! Every node line records which chats produced it. The chats themselves live
+//! next to the graph, in `../chats/<chat id>.json`; only their titles are read
+//! from there. A graph copied without its chats still loads, and its chats are
+//! then shown by id.
+//!
+//! [`Graph::load`] does the merging. Everything in the resulting [`Graph`]
+//! refers to other items by index into its vectors, so the viewer can keep
+//! plain `usize` handles instead of string ids.
 
 use std::collections::{HashMap, HashSet};
 use std::fs;
@@ -25,6 +39,14 @@ struct NodeLine {
     statement: String,
     #[serde(default)]
     aliases: Vec<String>,
+    #[serde(default)]
+    provenance: Vec<Provenance>,
+}
+
+#[derive(Deserialize)]
+struct Provenance {
+    #[serde(rename = "chatId", default)]
+    chat_id: String,
 }
 
 #[derive(Deserialize)]
@@ -46,8 +68,18 @@ struct RawPos {
     y: f64,
 }
 
+/// The fields of a chat file that the viewer uses. Serde skips the rest,
+/// including the message history that makes up nearly all of the file.
+#[derive(Deserialize)]
+struct ChatFile {
+    title: Option<String>,
+    #[serde(rename = "createdAt")]
+    created_at: Option<String>,
+}
+
 /// A proposition in the graph.
 pub struct Node {
+    /// The ledger id, such as `n_ae30b96a9e27`.
     pub id: String,
     /// Short label, as shown on the canvas.
     pub name: String,
@@ -57,34 +89,89 @@ pub struct Node {
     pub aliases: Vec<String>,
     /// World-space position.
     pub pos: [f32; 2],
-    /// Indices of chains whose conclusion is this node.
+    /// Indices into [`Graph::chats`] of the chats that asserted this node,
+    /// in ledger order and without duplicates. Empty if the ledger records no
+    /// provenance.
+    pub chats: Vec<usize>,
+    /// Indices into [`Graph::chains`] of chains whose conclusion is this node.
     pub concluded_by: Vec<usize>,
-    /// Indices of chains that use this node as a premise.
+    /// Indices into [`Graph::chains`] of chains that use this node as a
+    /// premise.
     pub premise_of: Vec<usize>,
 }
 
 /// A reasoning chain: premises that jointly imply a conclusion.
 pub struct Chain {
+    /// The ledger id of the first assertion of this chain, such as
+    /// `arg_4a34b846f29f`.
     pub id: String,
-    /// Node indices, sorted by node id.
+    /// Indices into [`Graph::nodes`], sorted by node id and never empty.
     pub premises: Vec<usize>,
+    /// Index into [`Graph::nodes`] of the conclusion.
     pub conclusion: usize,
-    /// World-space junction where co-premise lines meet. Only drawn for
+    /// World-space junction where the premise lines meet. Only drawn for
     /// chains with more than one premise.
     pub junction: [f32; 2],
 }
 
+/// A LearnHarness chat that contributed propositions to the graph.
+pub struct Chat {
+    /// The chat id, such as `chat_mxd1qtw6_28519010`.
+    pub id: String,
+    /// The chat's title, or `None` if its file is missing, unreadable or
+    /// untitled.
+    pub title: Option<String>,
+    /// Creation time as an RFC 3339 string, if known. Only used for ordering.
+    pub created_at: Option<String>,
+    /// Indices into [`Graph::nodes`] of the nodes this chat asserted, sorted
+    /// case-insensitively by name.
+    pub nodes: Vec<usize>,
+}
+
+impl Chat {
+    /// Returns the title, or the id if the chat has no title.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use chainview::data::Chat;
+    ///
+    /// let mut chat = Chat {
+    ///     id: "chat_1".into(),
+    ///     title: None,
+    ///     created_at: None,
+    ///     nodes: Vec::new(),
+    /// };
+    /// assert_eq!(chat.display_title(), "chat_1");
+    /// chat.title = Some("Operating Systems".into());
+    /// assert_eq!(chat.display_title(), "Operating Systems");
+    /// ```
+    pub fn display_title(&self) -> &str {
+        self.title.as_deref().unwrap_or(&self.id)
+    }
+}
+
 /// A fully merged graph, ready for display.
 pub struct Graph {
+    /// Every proposition, in order of first assertion.
     pub nodes: Vec<Node>,
+    /// Every distinct chain, in order of first assertion.
     pub chains: Vec<Chain>,
-    /// World-space bounding box as (min, max).
+    /// Every chat that asserted at least one node, oldest first. Chats with
+    /// no known creation time come last, in order of first mention.
+    pub chats: Vec<Chat>,
+    /// Indices into [`Graph::nodes`] of nodes with no recorded chat, sorted
+    /// case-insensitively by name.
+    pub orphans: Vec<usize>,
+    /// World-space bounding box of all nodes and drawn junctions, as
+    /// `(min, max)`. Never empty: an empty graph gets a box around the origin.
     pub bounds: ([f32; 2], [f32; 2]),
     /// The directory the ledgers were read from.
     pub dir: PathBuf,
-    /// Modification time of `nodes.jsonl`.
+    /// Modification time of `nodes.jsonl`, if the platform reports one.
     pub modified: Option<SystemTime>,
-    /// Number of nodes whose position was missing from `positions.json`.
+    /// Number of nodes whose position was missing from `positions.json` and
+    /// had to be computed.
     pub unplaced: usize,
 }
 
@@ -92,12 +179,32 @@ const NODES_FILE: &str = "nodes.jsonl";
 const CHAINS_FILE: &str = "chains.jsonl";
 const POSITIONS_FILE: &str = "positions.json";
 
-/// Returns the directories searched for ledgers, in order.
+/// Returns the directories that may hold the ledgers, in the order they are
+/// tried.
 ///
-/// An explicit `arg` may point at the `graph` directory itself, at a data
-/// directory containing `graph`, or at an install root containing
-/// `data/graph`. Without `arg`, `LH_DATA_DIR` and the desktop app's
-/// per-platform user-data locations are tried.
+/// An explicit `arg` may name the `graph` directory itself, a data directory
+/// containing `graph`, or an install root containing `data/graph`, so all
+/// three interpretations are returned. Without `arg`, the result is the
+/// `graph` directory under `LH_DATA_DIR`, followed by the desktop app's
+/// per-platform data locations. None of the returned paths are checked for
+/// existence; [`resolve_dir`] does that.
+///
+/// # Examples
+///
+/// ```
+/// use std::path::{Path, PathBuf};
+/// use chainview::data::candidate_dirs;
+///
+/// let dirs = candidate_dirs(Some(Path::new("/srv/lh")));
+/// assert_eq!(
+///     dirs,
+///     [
+///         PathBuf::from("/srv/lh"),
+///         PathBuf::from("/srv/lh/graph"),
+///         PathBuf::from("/srv/lh/data/graph"),
+///     ]
+/// );
+/// ```
 pub fn candidate_dirs(arg: Option<&Path>) -> Vec<PathBuf> {
     let mut out = Vec::new();
     if let Some(arg) = arg {
@@ -122,6 +229,8 @@ pub fn candidate_dirs(arg: Option<&Path>) -> Vec<PathBuf> {
         app_roots.push(PathBuf::from(dir));
     }
     for root in app_roots {
+        // Electron derives the directory from the product name, whose case
+        // has differed between releases.
         for name in ["LearnHarness", "learnharness"] {
             out.push(root.join(name).join("data").join("graph"));
         }
@@ -129,7 +238,13 @@ pub fn candidate_dirs(arg: Option<&Path>) -> Vec<PathBuf> {
     out
 }
 
-/// Finds the first candidate directory that contains `nodes.jsonl`.
+/// Returns the first directory from [`candidate_dirs`] that contains
+/// `nodes.jsonl`.
+///
+/// # Errors
+///
+/// Returns an error listing every directory tried if none of them contains
+/// `nodes.jsonl`.
 pub fn resolve_dir(arg: Option<&Path>) -> Result<PathBuf> {
     let candidates = candidate_dirs(arg);
     for dir in &candidates {
@@ -145,15 +260,18 @@ pub fn resolve_dir(arg: Option<&Path>) -> Result<PathBuf> {
     bail!("no {NODES_FILE} found; tried:\n{tried}")
 }
 
-/// Strips quote, colon and period debris from the ends of a model-written
-/// label, matching how LearnHarness cleans node names.
+/// Strips whitespace, quotes, colons and periods from both ends of a
+/// model-written label, the same cleanup LearnHarness applies to node names.
 fn clean_label(s: &str) -> String {
     let debris = |c: char| c.is_whitespace() || matches!(c, ':' | '.' | '"' | '\'' | '`');
     s.trim_matches(debris).to_string()
 }
 
-/// Calls `f` for every line of a JSONL file that parses as `T`.
-/// Malformed lines are skipped, as LearnHarness does.
+/// Calls `f` with every line of the JSONL file at `path` that parses as `T`.
+///
+/// Malformed lines are skipped rather than reported, as LearnHarness does: a
+/// ledger may end in a half-written line if the app was killed mid-append. A
+/// missing file is treated as empty.
 fn read_jsonl<T: for<'de> Deserialize<'de>>(path: &Path, mut f: impl FnMut(T)) -> Result<()> {
     let file = match fs::File::open(path) {
         Ok(file) => file,
@@ -173,9 +291,11 @@ fn read_jsonl<T: for<'de> Deserialize<'de>>(path: &Path, mut f: impl FnMut(T)) -
     Ok(())
 }
 
-/// Deterministic pseudo-random offset in `[-1, 1]^2` derived from a string,
-/// used to spread out nodes that are placed by fallback rules.
+/// Returns a deterministic pseudo-random offset in `[-1, 1]^2` derived from
+/// `key`, used to spread out nodes placed by the fallback layout so they do
+/// not land exactly on top of each other.
 fn jitter(key: &str) -> [f32; 2] {
+    // 64-bit FNV-1a: stable across runs and platforms, unlike `DefaultHasher`.
     let mut h: u64 = 0xcbf2_9ce4_8422_2325;
     for b in key.bytes() {
         h ^= u64::from(b);
@@ -186,31 +306,145 @@ fn jitter(key: &str) -> [f32; 2] {
     [a * 2.0 - 1.0, b * 2.0 - 1.0]
 }
 
+/// Returns whether `id` is safe to use as a file name in the chats directory.
+///
+/// Chat ids come from the ledger, so a crafted id such as `../../etc/passwd`
+/// must not be able to point the title lookup outside that directory.
+fn is_plain_id(id: &str) -> bool {
+    !id.is_empty()
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+}
+
+/// Returns the directories that may hold chat files for the graph in `dir`.
+fn chat_dirs(dir: &Path) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    if let Some(parent) = dir.parent() {
+        out.push(parent.join("chats"));
+    }
+    // A graph copied to another machine may carry its chats inside it.
+    out.push(dir.join("chats"));
+    out
+}
+
+/// Reads the title and creation time of `chat` from the first of `dirs` that
+/// has a readable file for it. Leaves both `None` if there is none.
+fn read_chat_header(chat: &mut Chat, dirs: &[PathBuf]) {
+    if !is_plain_id(&chat.id) {
+        return;
+    }
+    for dir in dirs {
+        let Ok(raw) = fs::read(dir.join(format!("{}.json", chat.id))) else {
+            continue;
+        };
+        if let Ok(file) = serde_json::from_slice::<ChatFile>(&raw) {
+            chat.title = file
+                .title
+                .map(|t| t.trim().to_string())
+                .filter(|t| !t.is_empty());
+            chat.created_at = file.created_at;
+        }
+        return;
+    }
+}
+
 impl Graph {
-    /// Reads and merges the ledgers in `dir`.
+    /// Reads and merges the ledgers in `dir`, and the titles of the chats
+    /// they mention.
+    ///
+    /// Nodes without a stored position are placed near their neighbors (see
+    /// [`Graph::unplaced`]). A missing `chains.jsonl`, `positions.json` or
+    /// chat file is not an error; the graph is simply missing that
+    /// information. Malformed ledger lines are skipped.
+    ///
+    /// This reads every ledger in full and parses every referenced chat file,
+    /// which for a large chat means parsing its whole message history to
+    /// reach the title.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if a ledger exists but cannot be opened or read, for
+    /// example because of permissions or an I/O failure. A missing
+    /// `nodes.jsonl` yields an empty graph rather than an error; use
+    /// [`resolve_dir`] first to find a directory that has one.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use std::fs;
+    /// use chainview::data::Graph;
+    ///
+    /// let dir = std::env::temp_dir().join(format!("chainview-doc-{}", std::process::id()));
+    /// fs::create_dir_all(&dir)?;
+    /// fs::write(
+    ///     dir.join("nodes.jsonl"),
+    ///     concat!(
+    ///         r#"{"id":"n_a","name":"A","statement":"A holds"}"#, "\n",
+    ///         r#"{"id":"n_b","name":"B","statement":"B holds"}"#, "\n",
+    ///     ),
+    /// )?;
+    /// fs::write(
+    ///     dir.join("chains.jsonl"),
+    ///     r#"{"id":"arg_1","premises":["n_a"],"conclusion":"n_b"}"#,
+    /// )?;
+    ///
+    /// let graph = Graph::load(&dir)?;
+    /// assert_eq!(graph.nodes.len(), 2);
+    /// assert_eq!(graph.nodes[1].concluded_by, [0]);
+    /// // Without positions.json, both nodes were placed by the fallback layout.
+    /// assert_eq!(graph.unplaced, 2);
+    /// # fs::remove_dir_all(&dir)?;
+    /// # Ok::<(), anyhow::Error>(())
+    /// ```
     pub fn load(dir: &Path) -> Result<Self> {
         let mut nodes: Vec<Node> = Vec::new();
-        let mut index: HashMap<String, usize> = HashMap::new();
+        let mut chats: Vec<Chat> = Vec::new();
+        let mut node_index: HashMap<String, usize> = HashMap::new();
+        let mut chat_index: HashMap<String, usize> = HashMap::new();
         read_jsonl::<NodeLine>(&dir.join(NODES_FILE), |line| {
-            if let Some(&ix) = index.get(&line.id) {
-                let node = &mut nodes[ix];
-                for phrasing in std::iter::once(line.statement).chain(line.aliases) {
-                    if !phrasing.is_empty() && !node.aliases.contains(&phrasing) {
-                        node.aliases.push(phrasing);
+            let ix = match node_index.get(&line.id) {
+                Some(&ix) => {
+                    let node = &mut nodes[ix];
+                    for phrasing in std::iter::once(line.statement).chain(line.aliases) {
+                        if !phrasing.is_empty() && !node.aliases.contains(&phrasing) {
+                            node.aliases.push(phrasing);
+                        }
                     }
+                    ix
                 }
-                return;
+                None => {
+                    node_index.insert(line.id.clone(), nodes.len());
+                    nodes.push(Node {
+                        id: line.id,
+                        name: clean_label(&line.name),
+                        statement: line.statement.trim().to_string(),
+                        aliases: line.aliases,
+                        pos: [0.0, 0.0],
+                        chats: Vec::new(),
+                        concluded_by: Vec::new(),
+                        premise_of: Vec::new(),
+                    });
+                    nodes.len() - 1
+                }
+            };
+            for p in line.provenance {
+                if p.chat_id.is_empty() {
+                    continue;
+                }
+                let chat = *chat_index.entry(p.chat_id).or_insert_with_key(|id| {
+                    chats.push(Chat {
+                        id: id.clone(),
+                        title: None,
+                        created_at: None,
+                        nodes: Vec::new(),
+                    });
+                    chats.len() - 1
+                });
+                if !nodes[ix].chats.contains(&chat) {
+                    nodes[ix].chats.push(chat);
+                }
             }
-            index.insert(line.id.clone(), nodes.len());
-            nodes.push(Node {
-                id: line.id,
-                name: clean_label(&line.name),
-                statement: line.statement.trim().to_string(),
-                aliases: line.aliases,
-                pos: [0.0, 0.0],
-                concluded_by: Vec::new(),
-                premise_of: Vec::new(),
-            });
         })?;
 
         let mut chains: Vec<Chain> = Vec::new();
@@ -219,7 +453,7 @@ impl Graph {
             if line.premises.is_empty() {
                 return;
             }
-            let Some(&conclusion) = index.get(&line.conclusion) else {
+            let Some(&conclusion) = node_index.get(&line.conclusion) else {
                 return;
             };
             let mut premise_ids = line.premises;
@@ -227,8 +461,11 @@ impl Graph {
             premise_ids.dedup();
             let mut premises = Vec::with_capacity(premise_ids.len());
             for id in &premise_ids {
-                match index.get(id) {
+                match node_index.get(id) {
                     Some(&ix) => premises.push(ix),
+                    // A chain that cites a node missing from the ledger is
+                    // dropped whole: drawing it with fewer premises would
+                    // misstate the argument.
                     None => return,
                 }
             }
@@ -275,6 +512,9 @@ impl Graph {
 
         for chain in &mut chains {
             chain.junction = lookup(&chain.id).unwrap_or_else(|| {
+                // Without a stored junction, put it 60% of the way from the
+                // premises' centroid to the conclusion, so the merged line
+                // is visibly shared before it reaches the arrowhead.
                 let n = chain.premises.len() as f32;
                 let mut c = [0.0f32; 2];
                 for &p in &chain.premises {
@@ -305,6 +545,50 @@ impl Graph {
             max = [100.0, 100.0];
         }
 
+        let dirs = chat_dirs(dir);
+        for chat in &mut chats {
+            read_chat_header(chat, &dirs);
+        }
+        let mut orphans = Vec::new();
+        for (ix, node) in nodes.iter().enumerate() {
+            if node.chats.is_empty() {
+                orphans.push(ix);
+            }
+            for &c in &node.chats {
+                chats[c].nodes.push(ix);
+            }
+        }
+        let by_name = |&ix: &usize| nodes[ix].name.to_lowercase();
+        orphans.sort_by_cached_key(by_name);
+        for chat in &mut chats {
+            chat.nodes.sort_by_cached_key(by_name);
+        }
+        // Sorting chats invalidates `Node::chats`, so sort a permutation and
+        // remap the indices through it.
+        let mut order: Vec<usize> = (0..chats.len()).collect();
+        order.sort_by(
+            |&a, &b| match (&chats[a].created_at, &chats[b].created_at) {
+                (Some(x), Some(y)) => x.cmp(y),
+                (Some(_), None) => std::cmp::Ordering::Less,
+                (None, Some(_)) => std::cmp::Ordering::Greater,
+                (None, None) => a.cmp(&b),
+            },
+        );
+        let mut new_index = vec![0; chats.len()];
+        for (new, &old) in order.iter().enumerate() {
+            new_index[old] = new;
+        }
+        for node in &mut nodes {
+            for c in &mut node.chats {
+                *c = new_index[*c];
+            }
+        }
+        let mut slots: Vec<Option<Chat>> = chats.into_iter().map(Some).collect();
+        let chats: Vec<Chat> = order
+            .iter()
+            .map(|&old| slots[old].take().expect("`order` is a permutation"))
+            .collect();
+
         let modified = fs::metadata(dir.join(NODES_FILE))
             .and_then(|m| m.modified())
             .ok();
@@ -312,6 +596,8 @@ impl Graph {
         Ok(Graph {
             nodes,
             chains,
+            chats,
+            orphans,
             bounds: (min, max),
             dir: dir.to_path_buf(),
             modified,
@@ -319,7 +605,16 @@ impl Graph {
         })
     }
 
-    /// Returns the nodes directly connected to `ix` through any chain.
+    /// Returns the nodes one chain step away from node `ix`: the premises of
+    /// every chain concluding it and the conclusion of every chain it is a
+    /// premise of.
+    ///
+    /// A node may be yielded more than once if it is connected through
+    /// several chains.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `ix` is not a valid index into [`Graph::nodes`].
     pub fn neighbors(&self, ix: usize) -> impl Iterator<Item = usize> + '_ {
         let node = &self.nodes[ix];
         node.concluded_by
@@ -329,11 +624,15 @@ impl Graph {
     }
 }
 
-/// Places nodes that have no stored position and returns how many there were.
+/// Positions the nodes not marked in `placed` and returns how many there
+/// were. On return, every entry of `placed` is `true`.
 ///
-/// Each pass puts an unplaced node at the centroid of its placed neighbors.
-/// Nodes with no placed neighbors after the passes are laid out on a grid
-/// below the existing bounding box.
+/// Placement runs in passes: each pass puts every unplaced node that has a
+/// placed neighbor at the centroid of those neighbors, plus a small jitter.
+/// Passes repeat until one places nothing, so a chain of unplaced nodes
+/// hanging off the layout is filled in from the placed end. Whatever is still
+/// unplaced after that has no path to a placed node, and is laid out on a
+/// grid below the existing layout.
 fn place_missing(nodes: &mut [Node], chains: &[Chain], placed: &mut [bool]) -> usize {
     let missing = placed.iter().filter(|p| !**p).count();
     if missing == 0 {
@@ -348,6 +647,10 @@ fn place_missing(nodes: &mut [Node], chains: &[Chain], placed: &mut [bool]) -> u
         }
     }
 
+    // The typical distance between placed nodes, estimated as the side of
+    // the square each one would get if they shared the bounding box evenly.
+    // Jitter and grid spacing scale with it so fallback placements look like
+    // they belong to the same layout.
     let spacing = {
         let mut min = [f32::INFINITY; 2];
         let mut max = [f32::NEG_INFINITY; 2];
@@ -431,10 +734,15 @@ mod tests {
         fs::write(dir.join(name), body).unwrap();
     }
 
+    fn temp_dir(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("chainview-{tag}-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
     #[test]
     fn merges_nodes_and_chains() {
-        let dir = std::env::temp_dir().join(format!("chainview-test-{}", std::process::id()));
-        fs::create_dir_all(&dir).unwrap();
+        let dir = temp_dir("merge");
         write(
             &dir,
             NODES_FILE,
@@ -483,6 +791,64 @@ mod tests {
         assert_eq!(g.nodes[0].premise_of, vec![0, 1]);
         assert_eq!(g.unplaced, 1);
         assert!(g.nodes[2].pos[0].is_finite());
+        assert!(g.chats.is_empty());
+        assert_eq!(g.orphans, vec![0, 1, 2]);
         fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn groups_nodes_by_chat_and_reads_titles() {
+        let root = temp_dir("chats");
+        let graph = root.join("graph");
+        let chats = root.join("chats");
+        fs::create_dir_all(&graph).unwrap();
+        fs::create_dir_all(&chats).unwrap();
+        write(
+            &graph,
+            NODES_FILE,
+            concat!(
+                r#"{"id":"n_z","name":"Zeta","statement":"z","provenance":[{"chatId":"chat_new"}]}"#,
+                "\n",
+                r#"{"id":"n_a","name":"alpha","statement":"a","provenance":[{"chatId":"chat_new"}]}"#,
+                "\n",
+                r#"{"id":"n_o","name":"Orphan","statement":"o"}"#,
+                "\n",
+                r#"{"id":"n_z","name":"Zeta","statement":"z2","provenance":[{"chatId":"chat_old"}]}"#,
+                "\n",
+                r#"{"id":"n_b","name":"Beta","statement":"b","provenance":[{"chatId":"../escape"}]}"#,
+                "\n",
+            ),
+        );
+        write(
+            &chats,
+            "chat_new.json",
+            r#"{"id":"chat_new","title":" Newer ","createdAt":"2026-02-01T00:00:00Z","messages":[]}"#,
+        );
+        write(
+            &chats,
+            "chat_old.json",
+            r#"{"id":"chat_old","title":"Older","createdAt":"2026-01-01T00:00:00Z","messages":[]}"#,
+        );
+
+        let g = Graph::load(&graph).unwrap();
+        let titles: Vec<&str> = g.chats.iter().map(Chat::display_title).collect();
+        // Sorted by creation time; the unreadable id falls back to itself
+        // and sorts last.
+        assert_eq!(titles, ["Older", "Newer", "../escape"]);
+        // Node 0 (Zeta) was first asserted by chat_new, now index 1.
+        assert_eq!(g.nodes[0].chats, vec![1, 0]);
+        // Names sort case-insensitively.
+        assert_eq!(g.chats[1].nodes, vec![1, 0]);
+        assert_eq!(g.chats[0].nodes, vec![0]);
+        assert_eq!(g.orphans, vec![2]);
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn rejects_path_like_chat_ids() {
+        assert!(is_plain_id("chat_mxd1qtw6_28519010"));
+        assert!(!is_plain_id("../x"));
+        assert!(!is_plain_id("a/b"));
+        assert!(!is_plain_id(""));
     }
 }
