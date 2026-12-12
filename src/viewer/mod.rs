@@ -1,0 +1,1049 @@
+//! The main window: the graph canvas with its floating panels.
+//!
+//! The canvas fills the window. Over it float a sidebar listing the
+//! propositions, grouped by the chat that produced them; a toolbar for
+//! history, framing and the theme; a card describing the selected
+//! proposition and the chains around it; and a status pill with the legend.
+//!
+//! All state lives in [`Viewer`]. This module holds that state and the input
+//! handling; the [`panels`] module renders it.
+//!
+//! # Selection and history
+//!
+//! # Chats
+//!
+//! Every proposition was asserted by one or more chats. The sidebar groups
+//! propositions under their chats' titles, and the canvas draws each chat as
+//! a colored region around the propositions it introduced (see
+//! [`graph_view::Regions`]). A chat's color is the same in both places.
+//!
+//! Selecting a proposition highlights its derivation and its direct
+//! consequences on the canvas, dims everything else, and shows it in the
+//! detail card. Deselecting (`esc` outside the search field, clicking empty
+//! canvas, or the card's close button) turns every element back on. Each
+//! selection change, deselection included, is recorded in a back/forward
+//! history like a browser's.
+
+mod panels;
+
+use std::cell::Cell;
+use std::collections::HashSet;
+use std::rc::Rc;
+use std::time::{Duration, Instant};
+
+use gpui::{
+    Bounds, Context, FocusHandle, KeyDownEvent, ListAlignment, ListOffset, ListState, MouseButton,
+    MouseDownEvent, MouseMoveEvent, PinchEvent, Pixels, Point, ScrollDelta, ScrollEvent,
+    ScrollHandle, Window, point, px,
+};
+
+use crate::data::Graph;
+use crate::graph_view::{self, Camera, Highlight, Insets, Regions};
+use crate::search::{Hit, SearchIndex};
+use crate::theme::{Theme, ThemeKind};
+use crate::ui::{Fonts, GAP};
+
+/// Width of the sidebar when the viewer opens, and after double-clicking
+/// its resize handle.
+const SIDEBAR_WIDTH: f32 = 320.0;
+/// Narrowest the sidebar can be dragged.
+const SIDEBAR_MIN_WIDTH: f32 = 240.0;
+/// Widest the sidebar can be dragged, before the window-size limit.
+const SIDEBAR_MAX_WIDTH: f32 = 720.0;
+/// Width of the detail card.
+const DETAIL_WIDTH: f32 = 380.0;
+/// Height of the toolbar card, which the detail card sits below.
+const TOOLBAR_HEIGHT: f32 = 38.0;
+/// Height reserved along the bottom edge for the status pill.
+const STATUS_HEIGHT: f32 = 44.0;
+/// Duration of the camera's glide to a new target.
+const CAMERA_ANIMATION: Duration = Duration::from_millis(220);
+/// Derivation depth shown when the viewer opens.
+const DEFAULT_TRACE_DEPTH: usize = 4;
+/// Largest derivation depth the stepper allows.
+const MAX_TRACE_DEPTH: usize = 12;
+/// Rows after which the derivation tree is cut off, to keep huge
+/// derivations from stalling the detail card.
+const MAX_TREE_ROWS: usize = 400;
+/// Distance in pixels the pointer must travel before a press becomes a drag
+/// rather than a click.
+const DRAG_THRESHOLD: f32 = 3.0;
+
+/// A camera glide in progress.
+struct CameraAnimation {
+    from: Camera,
+    to: Camera,
+    start: Instant,
+}
+
+/// A mouse press on the canvas that may turn into a pan.
+struct Drag {
+    /// Where the press started.
+    origin: Point<Pixels>,
+    /// Where the pointer was at the last move event.
+    last: Point<Pixels>,
+    /// Whether the pointer has left the [`DRAG_THRESHOLD`] radius. Until it
+    /// has, releasing the button counts as a click.
+    moved: bool,
+}
+
+/// A row in the derivation tree of the selected node.
+enum TreeRow {
+    /// A premise, indented by `depth`.
+    Node {
+        /// Index of the premise.
+        node: usize,
+        /// Nesting level, 0 for direct premises of the selection.
+        depth: usize,
+        /// The node already appears earlier in the tree and is not expanded
+        /// again here.
+        repeat: bool,
+        /// The node has premises of its own that the depth limit cut off.
+        more: bool,
+    },
+    /// Header for one of several independent arguments for the same node.
+    Argument {
+        /// Nesting level of the argument's premises.
+        depth: usize,
+        /// 1-based position among the node's arguments.
+        index: usize,
+        /// Number of arguments the node has.
+        count: usize,
+    },
+}
+
+/// A row in the sidebar list.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ListRow {
+    /// The heading of a group, by group index (see [`Viewer::group_nodes`]).
+    Group(usize),
+    /// A proposition.
+    Node {
+        /// Index of the node.
+        node: usize,
+        /// Index into [`Viewer::hits`] when the list shows search results,
+        /// used to highlight the matched characters.
+        hit: Option<usize>,
+        /// Index of the group the row is listed under, when grouped.
+        group: Option<usize>,
+    },
+}
+
+/// The application's root view.
+pub struct Viewer {
+    graph: Rc<Graph>,
+    index: SearchIndex,
+    query: String,
+    /// When set, the next typed character replaces the whole query.
+    replace_query: bool,
+    hits: Rc<Vec<Hit>>,
+    /// How long the last query took, shown next to the result count.
+    last_query: Duration,
+    /// The sidebar's rows: search results while searching, otherwise the
+    /// group headings with the propositions of every expanded group.
+    rows: Rc<Vec<ListRow>>,
+    /// Index into `rows` of the keyboard cursor.
+    cursor: usize,
+    list: ListState,
+    /// Whether each group is collapsed, indexed by group.
+    collapsed: Vec<bool>,
+    detail_scroll: ScrollHandle,
+    selected: Option<usize>,
+    /// Earlier selections, most recent last. `None` records a deselection.
+    back: Vec<Option<usize>>,
+    /// Selections undone by going back, most recent last.
+    forward: Vec<Option<usize>>,
+    highlight: Rc<Highlight>,
+    tree: Vec<TreeRow>,
+    trace_depth: usize,
+    camera: Camera,
+    /// The canvas size and insets the camera was last fitted to, while it
+    /// still shows that automatic fit. The window manager may resize the
+    /// window after it opens, and the sidebar changes the insets, so the fit
+    /// is redone whenever either changes, until the user first moves the
+    /// camera and this becomes `None`. Starts out with an impossible size so
+    /// the first render fits.
+    auto_fit: Option<([f32; 2], Insets)>,
+    animation: Option<CameraAnimation>,
+    /// The canvas's bounds as of the last paint, shared with the paint
+    /// callback that records them.
+    canvas_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
+    drag: Option<Drag>,
+    hovered: Option<usize>,
+    search_focus: FocusHandle,
+    root_focus: FocusHandle,
+    theme: Theme,
+    fonts: Fonts,
+    sidebar_open: bool,
+    /// Current width of the sidebar.
+    sidebar_width: f32,
+    /// Whether the sidebar's resize handle is being dragged.
+    resizing: bool,
+    /// Whether the shortcut card is shown while nothing is selected.
+    help_open: bool,
+    regions: Rc<Regions>,
+    /// Whether chat regions are drawn on the canvas.
+    show_regions: bool,
+}
+
+impl Viewer {
+    /// Creates the view for `graph`, drawn with `fonts`.
+    ///
+    /// The theme follows the window's light or dark appearance. The search
+    /// field starts focused, so typing immediately searches.
+    pub fn new(graph: Graph, fonts: Fonts, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let graph = Rc::new(graph);
+        let mut index = SearchIndex::new(&graph);
+        let hits = Rc::new(index.query(&graph, ""));
+        let search_focus = cx.focus_handle();
+        window.focus(&search_focus, cx);
+        let group_count = graph.chats.len() + 1;
+        let regions = Rc::new(Regions::new(&graph));
+        let mut viewer = Self {
+            highlight: Rc::new(Highlight::compute(&graph, None, DEFAULT_TRACE_DEPTH)),
+            index,
+            query: String::new(),
+            replace_query: false,
+            hits,
+            last_query: Duration::ZERO,
+            rows: Rc::new(Vec::new()),
+            cursor: 0,
+            list: ListState::new(0, ListAlignment::Top, px(400.0)),
+            // With a single group there is nothing to choose between, so it
+            // starts open; with several, the headings give an overview.
+            collapsed: vec![graph.chats.len() > 1; group_count],
+            graph,
+            detail_scroll: ScrollHandle::new(),
+            selected: None,
+            back: Vec::new(),
+            forward: Vec::new(),
+            tree: Vec::new(),
+            trace_depth: DEFAULT_TRACE_DEPTH,
+            camera: Camera {
+                center: [0.0, 0.0],
+                zoom: 1.0,
+            },
+            auto_fit: Some(([0.0, 0.0], Insets::ZERO)),
+            animation: None,
+            canvas_bounds: Rc::new(Cell::new(None)),
+            drag: None,
+            hovered: None,
+            search_focus,
+            root_focus: cx.focus_handle(),
+            theme: ThemeKind::for_appearance(window.appearance()).theme(),
+            fonts,
+            sidebar_open: true,
+            sidebar_width: SIDEBAR_WIDTH,
+            resizing: false,
+            help_open: true,
+            regions,
+            show_regions: true,
+        };
+        viewer.rebuild_rows();
+        viewer
+    }
+
+    /// Returns the margins of the canvas hidden behind the floating panels.
+    fn insets(&self) -> Insets {
+        Insets {
+            left: if self.sidebar_open {
+                self.sidebar_width + GAP * 2.0
+            } else {
+                GAP
+            },
+            top: GAP,
+            right: if self.selected.is_some() {
+                DETAIL_WIDTH + GAP * 2.0
+            } else {
+                GAP
+            },
+            bottom: STATUS_HEIGHT,
+        }
+    }
+
+    // ---- Sidebar and search ----
+
+    /// Returns whether the sidebar shows search results rather than groups.
+    fn searching(&self) -> bool {
+        !self.query.trim().is_empty()
+    }
+
+    /// Returns the number of groups, counting the group of nodes with no
+    /// chat even when it is empty.
+    fn group_count(&self) -> usize {
+        self.graph.chats.len() + 1
+    }
+
+    /// Returns the nodes listed under group `g`: chat `g` for `g` below the
+    /// number of chats, and the nodes with no chat for the last group.
+    fn group_nodes(&self, g: usize) -> &[usize] {
+        match self.graph.chats.get(g) {
+            Some(chat) => &chat.nodes,
+            None => &self.graph.orphans,
+        }
+    }
+
+    /// Returns the group a node is listed under first: its first chat, or
+    /// the no-chat group.
+    fn primary_group(&self, node: usize) -> usize {
+        self.graph.nodes[node]
+            .chats
+            .first()
+            .copied()
+            .unwrap_or(self.graph.chats.len())
+    }
+
+    /// Recomputes the sidebar rows from the query, hits and collapsed groups.
+    ///
+    /// Resets the list's measurements, and clamps the cursor to the new
+    /// rows. The caller decides where to scroll.
+    fn rebuild_rows(&mut self) {
+        let mut rows = Vec::new();
+        if self.searching() {
+            rows.extend(self.hits.iter().enumerate().map(|(i, h)| ListRow::Node {
+                node: h.node,
+                hit: Some(i),
+                group: None,
+            }));
+        } else {
+            for g in 0..self.group_count() {
+                let nodes = self.group_nodes(g);
+                if nodes.is_empty() {
+                    continue;
+                }
+                rows.push(ListRow::Group(g));
+                if !self.collapsed[g] {
+                    rows.extend(nodes.iter().map(|&node| ListRow::Node {
+                        node,
+                        hit: None,
+                        group: Some(g),
+                    }));
+                }
+            }
+        }
+        self.cursor = self.cursor.min(rows.len().saturating_sub(1));
+        self.list.reset(rows.len());
+        self.rows = Rc::new(rows);
+    }
+
+    fn scroll_list_to_top(&mut self) {
+        self.list.scroll_to(ListOffset {
+            item_ix: 0,
+            offset_in_item: px(0.0),
+        });
+    }
+
+    fn set_query(&mut self, query: String, cx: &mut Context<Self>) {
+        self.query = query;
+        self.replace_query = false;
+        let start = Instant::now();
+        let graph = self.graph.clone();
+        self.hits = Rc::new(self.index.query(&graph, &self.query));
+        self.last_query = start.elapsed();
+        self.cursor = 0;
+        self.rebuild_rows();
+        self.scroll_list_to_top();
+        if !self.searching()
+            && let Some(node) = self.selected
+        {
+            // Back in the grouped list, pick up where the selection is.
+            self.reveal_in_list(node, None);
+        }
+        cx.notify();
+    }
+
+    fn move_cursor(&mut self, delta: isize, cx: &mut Context<Self>) {
+        if self.rows.is_empty() {
+            return;
+        }
+        let last = self.rows.len() as isize - 1;
+        self.cursor = (self.cursor as isize + delta).clamp(0, last) as usize;
+        self.list.scroll_to_reveal_item(self.cursor);
+        cx.notify();
+    }
+
+    /// Acts on sidebar row `ix`: toggles a group, or selects and frames a
+    /// proposition.
+    fn activate_row(&mut self, ix: usize, cx: &mut Context<Self>) {
+        let Some(&row) = self.rows.get(ix) else {
+            return;
+        };
+        self.cursor = ix;
+        match row {
+            ListRow::Group(g) => self.set_group_collapsed(g, !self.collapsed[g], cx),
+            ListRow::Node { node, .. } => self.select(Some(node), true, true, cx),
+        }
+    }
+
+    /// Collapses or expands group `g`, keeping the cursor on its heading.
+    fn set_group_collapsed(&mut self, g: usize, collapsed: bool, cx: &mut Context<Self>) {
+        if self.searching() || self.collapsed[g] == collapsed {
+            return;
+        }
+        self.collapsed[g] = collapsed;
+        self.rebuild_rows();
+        if let Some(ix) = self.rows.iter().position(|r| *r == ListRow::Group(g)) {
+            self.cursor = ix;
+            self.list.scroll_to_reveal_item(ix);
+        }
+        cx.notify();
+    }
+
+    /// Returns the group of the row under the cursor, if the list is grouped.
+    fn cursor_group(&self) -> Option<usize> {
+        match self.rows.get(self.cursor)? {
+            ListRow::Group(g) => Some(*g),
+            ListRow::Node { group, .. } => *group,
+        }
+    }
+
+    /// Moves the list cursor to `node` and scrolls it into view.
+    ///
+    /// In the grouped list, the node is revealed under `group`, or under its
+    /// first chat if `group` is `None`, expanding that group if needed. Does
+    /// nothing if the node is not among the current search results.
+    fn reveal_in_list(&mut self, node: usize, group: Option<usize>) {
+        if !self.searching() {
+            let g = group.unwrap_or_else(|| self.primary_group(node));
+            if self.collapsed[g] {
+                self.collapsed[g] = false;
+                self.rebuild_rows();
+            }
+        }
+        let found = self.rows.iter().position(|r| match *r {
+            ListRow::Node {
+                node: n, group: g, ..
+            } => n == node && (group.is_none() || g == group),
+            ListRow::Group(_) => false,
+        });
+        if let Some(ix) = found {
+            self.cursor = ix;
+            self.list.scroll_to_reveal_item(ix);
+        }
+    }
+
+    /// Opens the sidebar on chat group `g` with the selection revealed in
+    /// it, clearing any search.
+    fn show_chat(&mut self, g: usize, cx: &mut Context<Self>) {
+        self.sidebar_open = true;
+        if self.searching() {
+            self.query.clear();
+            self.hits = Rc::new(Vec::new());
+            self.rebuild_rows();
+        }
+        match self.selected {
+            Some(node) => self.reveal_in_list(node, Some(g)),
+            None => self.set_group_collapsed(g, false, cx),
+        }
+        cx.notify();
+    }
+
+    fn focus_search(&mut self, replace: bool, window: &mut Window, cx: &mut Context<Self>) {
+        self.sidebar_open = true;
+        window.focus(&self.search_focus, cx);
+        self.replace_query = replace && !self.query.is_empty();
+        cx.notify();
+    }
+
+    fn focus_canvas(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        window.focus(&self.root_focus, cx);
+        self.replace_query = false;
+        cx.notify();
+    }
+
+    fn toggle_sidebar(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.sidebar_open = !self.sidebar_open;
+        if !self.sidebar_open && self.search_focus.is_focused(window) {
+            window.focus(&self.root_focus, cx);
+        }
+        cx.notify();
+    }
+
+    /// Sets the sidebar width for the resize handle at window x-coordinate
+    /// `x`, keeping at least 200 pixels of canvas visible.
+    fn resize_sidebar(&mut self, x: Pixels, window: &Window, cx: &mut Context<Self>) {
+        let max = (f32::from(window.viewport_size().width) - 200.0 - GAP * 2.0)
+            .clamp(SIDEBAR_MIN_WIDTH, SIDEBAR_MAX_WIDTH);
+        let width = (f32::from(x) - GAP).clamp(SIDEBAR_MIN_WIDTH, max);
+        if width != self.sidebar_width {
+            self.sidebar_width = width;
+            cx.notify();
+        }
+    }
+
+    fn toggle_regions(&mut self, cx: &mut Context<Self>) {
+        self.show_regions = !self.show_regions;
+        cx.notify();
+    }
+
+    fn toggle_theme(&mut self, cx: &mut Context<Self>) {
+        self.theme = self.theme.kind.toggled().theme();
+        cx.notify();
+    }
+
+    // ---- Selection and navigation ----
+
+    /// Selects `node`, or deselects if it is `None`.
+    ///
+    /// With `record`, the previous selection is pushed onto the back history
+    /// and the forward history is cleared. With `center`, the camera glides
+    /// to frame the new selection.
+    fn select(&mut self, node: Option<usize>, record: bool, center: bool, cx: &mut Context<Self>) {
+        if node == self.selected {
+            if center {
+                self.frame_selection();
+                cx.notify();
+            }
+            return;
+        }
+        if record {
+            self.back.push(self.selected);
+            self.forward.clear();
+        }
+        self.selected = node;
+        self.refresh_selection();
+        self.detail_scroll.set_offset(point(px(0.0), px(0.0)));
+        if let Some(node) = node {
+            self.reveal_in_list(node, None);
+            if center {
+                self.frame_selection();
+            }
+        }
+        cx.notify();
+    }
+
+    /// Deselects, turning every node and chain back on.
+    fn clear_selection(&mut self, cx: &mut Context<Self>) {
+        self.select(None, true, false, cx);
+    }
+
+    /// Recomputes the highlight and derivation tree for the selection.
+    fn refresh_selection(&mut self) {
+        self.highlight = Rc::new(Highlight::compute(
+            &self.graph,
+            self.selected,
+            self.trace_depth,
+        ));
+        self.tree = match self.selected {
+            Some(node) => derivation_rows(&self.graph, node, self.trace_depth),
+            None => Vec::new(),
+        };
+    }
+
+    fn go_back(&mut self, cx: &mut Context<Self>) {
+        if let Some(target) = self.back.pop() {
+            self.forward.push(self.selected);
+            self.select(target, false, true, cx);
+        }
+    }
+
+    fn go_forward(&mut self, cx: &mut Context<Self>) {
+        if let Some(target) = self.forward.pop() {
+            self.back.push(self.selected);
+            self.select(target, false, true, cx);
+        }
+    }
+
+    fn set_trace_depth(&mut self, depth: usize, cx: &mut Context<Self>) {
+        self.trace_depth = depth.clamp(1, MAX_TRACE_DEPTH);
+        self.refresh_selection();
+        cx.notify();
+    }
+
+    // ---- Camera ----
+
+    fn animate_to(&mut self, target: Camera) {
+        self.auto_fit = None;
+        self.animation = Some(CameraAnimation {
+            from: self.camera,
+            to: target,
+            start: Instant::now(),
+        });
+    }
+
+    /// Glides the camera to frame the selected node together with its
+    /// direct premises and the conclusions it directly supports.
+    ///
+    /// The camera never zooms out past the current zoom to fit distant
+    /// neighbors, unless the current zoom is above 1.5; zooming far out to
+    /// frame one long edge would lose the reader's place.
+    fn frame_selection(&mut self) {
+        let Some(sel) = self.selected else {
+            return;
+        };
+        let graph = &self.graph;
+        let mut min = graph.nodes[sel].pos;
+        let mut max = min;
+        let mut count = 0;
+        for n in graph.neighbors(sel) {
+            let p = graph.nodes[n].pos;
+            for i in 0..2 {
+                min[i] = min[i].min(p[i]);
+                max[i] = max[i].max(p[i]);
+            }
+            count += 1;
+        }
+        let size = self.last_canvas_size();
+        let insets = self.insets();
+        let target = if count == 0 {
+            Camera::centered_at(graph.nodes[sel].pos, self.camera.zoom, insets)
+        } else {
+            let fitted = Camera::fit((min, max), size, insets);
+            let zoom = fitted.zoom.min(self.camera.zoom.max(1.5));
+            Camera::centered_at(
+                [(min[0] + max[0]) / 2.0, (min[1] + max[1]) / 2.0],
+                zoom,
+                insets,
+            )
+        };
+        self.animate_to(target);
+    }
+
+    /// Returns the canvas size as of the last paint, or a guess before the
+    /// first one.
+    fn last_canvas_size(&self) -> [f32; 2] {
+        self.canvas_bounds
+            .get()
+            .map(|b| [f32::from(b.size.width), f32::from(b.size.height)])
+            .unwrap_or([800.0, 600.0])
+    }
+
+    /// Glides the camera to frame every node of chat `chat`.
+    fn frame_chat(&mut self, chat: usize, cx: &mut Context<Self>) {
+        let nodes = &self.graph.chats[chat].nodes;
+        let Some(&first) = nodes.first() else {
+            return;
+        };
+        let mut min = self.graph.nodes[first].pos;
+        let mut max = min;
+        for &ix in nodes {
+            let p = self.graph.nodes[ix].pos;
+            for i in 0..2 {
+                min[i] = min[i].min(p[i]);
+                max[i] = max[i].max(p[i]);
+            }
+        }
+        let target = Camera::fit((min, max), self.last_canvas_size(), self.insets());
+        self.animate_to(target);
+        cx.notify();
+    }
+
+    fn fit_all(&mut self, cx: &mut Context<Self>) {
+        let target = Camera::fit(self.graph.bounds, self.last_canvas_size(), self.insets());
+        self.animate_to(target);
+        cx.notify();
+    }
+
+    // ---- Input ----
+
+    fn on_key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        let ks = &event.keystroke;
+        let m = ks.modifiers;
+        let key = ks.key.as_str();
+        let ctrl = m.control || m.platform;
+
+        let handled = if ctrl && !m.alt && matches!(key, "k" | "f" | "l") {
+            self.focus_search(true, window, cx);
+            true
+        } else if ctrl && key == "b" {
+            self.toggle_sidebar(window, cx);
+            true
+        } else if ctrl && key == "t" {
+            self.toggle_theme(cx);
+            true
+        } else if ctrl && key == "g" {
+            self.toggle_regions(cx);
+            true
+        } else if m.alt && key == "left" {
+            self.go_back(cx);
+            true
+        } else if m.alt && key == "right" {
+            self.go_forward(cx);
+            true
+        } else if ctrl && key == "0" {
+            self.fit_all(cx);
+            true
+        } else if self.search_focus.is_focused(window) {
+            self.search_key(event, window, cx)
+        } else {
+            self.canvas_key(event, window, cx)
+        };
+        if handled {
+            cx.stop_propagation();
+        }
+    }
+
+    /// Handles a key press while the search field has focus. Returns whether
+    /// the key was used.
+    fn search_key(
+        &mut self,
+        event: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let ks = &event.keystroke;
+        let m = ks.modifiers;
+        let ctrl = m.control || m.platform;
+        match ks.key.as_str() {
+            "escape" => {
+                if self.query.is_empty() {
+                    self.focus_canvas(window, cx);
+                } else {
+                    self.set_query(String::new(), cx);
+                }
+            }
+            "enter" => {
+                let was_searching = self.searching();
+                self.activate_row(self.cursor, cx);
+                // After opening a result, typing starts a fresh search
+                // instead of extending the one that found it.
+                self.replace_query = was_searching;
+            }
+            "tab" => self.focus_canvas(window, cx),
+            "up" => self.move_cursor(-1, cx),
+            "down" => self.move_cursor(1, cx),
+            "pageup" => self.move_cursor(-10, cx),
+            "pagedown" => self.move_cursor(10, cx),
+            "left" => {
+                if let Some(g) = self.cursor_group() {
+                    self.set_group_collapsed(g, true, cx);
+                }
+            }
+            "right" => {
+                if let Some(&ListRow::Group(g)) = self.rows.get(self.cursor) {
+                    self.set_group_collapsed(g, false, cx);
+                }
+            }
+            "p" if ctrl => self.move_cursor(-1, cx),
+            "n" if ctrl => self.move_cursor(1, cx),
+            "a" if ctrl => {
+                self.replace_query = !self.query.is_empty();
+                cx.notify();
+            }
+            "u" if ctrl => self.set_query(String::new(), cx),
+            "backspace" => {
+                let next = if self.replace_query {
+                    String::new()
+                } else if ctrl {
+                    delete_word(&self.query)
+                } else {
+                    let mut q = self.query.clone();
+                    q.pop();
+                    q
+                };
+                self.set_query(next, cx);
+            }
+            "w" if ctrl => {
+                let next = delete_word(&self.query);
+                self.set_query(next, cx);
+            }
+            _ => {
+                if ctrl {
+                    return false;
+                }
+                let Some(text) = ks.key_char.as_deref() else {
+                    return false;
+                };
+                if text.is_empty() || text.chars().any(char::is_control) {
+                    return false;
+                }
+                let mut next = if self.replace_query {
+                    String::new()
+                } else {
+                    self.query.clone()
+                };
+                next.push_str(text);
+                self.set_query(next, cx);
+            }
+        }
+        true
+    }
+
+    /// Handles a key press while the canvas has focus. Returns whether the
+    /// key was used.
+    fn canvas_key(
+        &mut self,
+        event: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let ks = &event.keystroke;
+        let m = ks.modifiers;
+        let ctrl = m.control || m.platform;
+        let step = 80.0;
+        match ks.key.as_str() {
+            "escape" => self.clear_selection(cx),
+            "tab" | "/" => self.focus_search(true, window, cx),
+            "enter" => {
+                self.frame_selection();
+                cx.notify();
+            }
+            "backspace" => self.go_back(cx),
+            "left" => self.pan(step, 0.0, cx),
+            "right" => self.pan(-step, 0.0, cx),
+            "up" => self.pan(0.0, step, cx),
+            "down" => self.pan(0.0, -step, cx),
+            "=" | "+" if ctrl => self.zoom_center(1.25, cx),
+            "-" if ctrl => self.zoom_center(0.8, cx),
+            _ if ks.key_char.as_deref() == Some("?") => {
+                self.help_open = !self.help_open;
+                cx.notify();
+            }
+            _ => {
+                if ctrl {
+                    return false;
+                }
+                let Some(text) = ks.key_char.as_deref() else {
+                    return false;
+                };
+                if text.is_empty() || text.trim().is_empty() || text.chars().any(char::is_control) {
+                    return false;
+                }
+                // Typing on the canvas starts a search, as in the sidebar.
+                self.sidebar_open = true;
+                window.focus(&self.search_focus, cx);
+                self.set_query(text.to_string(), cx);
+            }
+        }
+        true
+    }
+
+    fn pan(&mut self, dx: f32, dy: f32, cx: &mut Context<Self>) {
+        self.animation = None;
+        self.auto_fit = None;
+        self.camera.pan(dx, dy);
+        cx.notify();
+    }
+
+    fn zoom_center(&mut self, factor: f32, cx: &mut Context<Self>) {
+        if let Some(bounds) = self.canvas_bounds.get() {
+            self.animation = None;
+            self.auto_fit = None;
+            self.camera.zoom_at(bounds.center(), &bounds, factor);
+            cx.notify();
+        }
+    }
+
+    fn canvas_mouse_down(
+        &mut self,
+        event: &MouseDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        window.focus(&self.root_focus, cx);
+        self.animation = None;
+        self.drag = Some(Drag {
+            origin: event.position,
+            last: event.position,
+            moved: false,
+        });
+        if event.click_count == 2
+            && let Some(bounds) = self.canvas_bounds.get()
+            && let Some(node) =
+                graph_view::hit_test(&self.graph, &self.camera, &bounds, event.position)
+        {
+            self.select(Some(node), true, true, cx);
+        }
+        cx.notify();
+    }
+
+    /// Updates the hovered node as the pointer moves over the canvas.
+    ///
+    /// Panning is handled by [`Viewer::drag_move`] instead, which keeps
+    /// receiving moves while the pointer is over a panel.
+    fn canvas_mouse_move(
+        &mut self,
+        event: &MouseMoveEvent,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.drag.is_some() {
+            return;
+        }
+        let Some(bounds) = self.canvas_bounds.get() else {
+            return;
+        };
+        let hovered = graph_view::hit_test(&self.graph, &self.camera, &bounds, event.position);
+        if hovered != self.hovered {
+            self.hovered = hovered;
+            cx.notify();
+        }
+    }
+
+    /// Pans the camera for a pointer move during a press on the canvas.
+    fn drag_move(
+        &mut self,
+        position: Point<Pixels>,
+        pressed: Option<MouseButton>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(drag) = &mut self.drag else {
+            return;
+        };
+        if pressed != Some(MouseButton::Left) {
+            // The release happened outside the window, so no up event came.
+            self.drag = None;
+            cx.notify();
+            return;
+        }
+        let dx = f32::from(position.x - drag.last.x);
+        let dy = f32::from(position.y - drag.last.y);
+        if !drag.moved {
+            let tx = f32::from(position.x - drag.origin.x);
+            let ty = f32::from(position.y - drag.origin.y);
+            drag.moved = tx * tx + ty * ty > DRAG_THRESHOLD * DRAG_THRESHOLD;
+        }
+        drag.last = position;
+        if drag.moved {
+            self.auto_fit = None;
+            self.camera.pan(dx, dy);
+            cx.notify();
+        }
+    }
+
+    /// Ends a press on the canvas. A press that never became a drag is a
+    /// click: on a node it selects the node, and on empty canvas it
+    /// deselects.
+    fn drag_end(&mut self, position: Point<Pixels>, cx: &mut Context<Self>) {
+        let Some(drag) = self.drag.take() else {
+            return;
+        };
+        if !drag.moved
+            && let Some(bounds) = self.canvas_bounds.get()
+        {
+            match graph_view::hit_test(&self.graph, &self.camera, &bounds, position) {
+                Some(node) => self.select(Some(node), true, false, cx),
+                None => self.clear_selection(cx),
+            }
+        }
+        cx.notify();
+    }
+
+    fn canvas_scroll(&mut self, event: &ScrollEvent, _window: &mut Window, cx: &mut Context<Self>) {
+        let Some(bounds) = self.canvas_bounds.get() else {
+            return;
+        };
+        self.animation = None;
+        self.auto_fit = None;
+        match event.delta {
+            // Touchpads report pixel deltas, and two-finger scrolling there
+            // means panning. Mouse wheels report lines and zoom instead, as
+            // does any scroll with ctrl held (which is also how pinches
+            // arrive on some platforms).
+            ScrollDelta::Pixels(delta) if !event.modifiers.control => {
+                self.camera.pan(f32::from(delta.x), f32::from(delta.y));
+            }
+            delta => {
+                let dy = f32::from(delta.pixel_delta(px(20.0)).y);
+                let factor = (dy * 0.006).exp();
+                self.camera.zoom_at(event.position, &bounds, factor);
+            }
+        }
+        cx.notify();
+    }
+
+    fn canvas_pinch(&mut self, event: &PinchEvent, _window: &mut Window, cx: &mut Context<Self>) {
+        let Some(bounds) = self.canvas_bounds.get() else {
+            return;
+        };
+        self.animation = None;
+        self.auto_fit = None;
+        self.camera
+            .zoom_at(event.position, &bounds, 1.0 + event.delta);
+        cx.notify();
+    }
+}
+
+/// Builds the derivation tree of `root`, following premises back for at most
+/// `max_depth` chain steps.
+///
+/// Each node is expanded at most once; later occurrences are listed with
+/// `repeat` set. The tree is cut off after [`MAX_TREE_ROWS`] rows.
+fn derivation_rows(graph: &Graph, root: usize, max_depth: usize) -> Vec<TreeRow> {
+    fn walk(
+        graph: &Graph,
+        ix: usize,
+        depth: usize,
+        max_depth: usize,
+        seen: &mut HashSet<usize>,
+        rows: &mut Vec<TreeRow>,
+    ) {
+        let chains = &graph.nodes[ix].concluded_by;
+        for (i, &c) in chains.iter().enumerate() {
+            if rows.len() >= MAX_TREE_ROWS {
+                return;
+            }
+            if chains.len() > 1 {
+                rows.push(TreeRow::Argument {
+                    depth,
+                    index: i + 1,
+                    count: chains.len(),
+                });
+            }
+            for &p in &graph.chains[c].premises {
+                if rows.len() >= MAX_TREE_ROWS {
+                    return;
+                }
+                let repeat = !seen.insert(p);
+                let has_premises = !graph.nodes[p].concluded_by.is_empty();
+                let expand = !repeat && depth + 1 < max_depth;
+                rows.push(TreeRow::Node {
+                    node: p,
+                    depth,
+                    repeat,
+                    more: !repeat && !expand && has_premises,
+                });
+                if expand {
+                    walk(graph, p, depth + 1, max_depth, seen, rows);
+                }
+            }
+        }
+    }
+
+    let mut seen = HashSet::from([root]);
+    let mut rows = Vec::new();
+    walk(graph, root, 0, max_depth, &mut seen, &mut rows);
+    rows
+}
+
+/// Returns `s` with its last word removed, keeping the whitespace before it,
+/// as `ctrl-w` does in a terminal.
+fn delete_word(s: &str) -> String {
+    let trimmed = s.trim_end();
+    match trimmed.rfind(char::is_whitespace) {
+        Some(i) => trimmed[..=i].to_string(),
+        None => String::new(),
+    }
+}
+
+/// Formats how long ago something happened, given the elapsed time `d`.
+fn format_age(d: Duration) -> String {
+    let s = d.as_secs();
+    match s {
+        0..=59 => "just now".into(),
+        60..=3599 => format!("{} min ago", s / 60),
+        3600..=86_399 => format!("{} h ago", s / 3600),
+        _ => format!("{} days ago", s / 86_400),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn delete_word_keeps_preceding_space() {
+        assert_eq!(delete_word("page table"), "page ");
+        assert_eq!(delete_word("page table  "), "page ");
+        assert_eq!(delete_word("page"), "");
+        assert_eq!(delete_word(""), "");
+    }
+
+    #[test]
+    fn format_age_picks_unit() {
+        assert_eq!(format_age(Duration::from_secs(5)), "just now");
+        assert_eq!(format_age(Duration::from_secs(150)), "2 min ago");
+        assert_eq!(format_age(Duration::from_secs(7200)), "2 h ago");
+        assert_eq!(format_age(Duration::from_secs(3 * 86_400)), "3 days ago");
+    }
+}

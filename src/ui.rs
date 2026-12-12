@@ -1,0 +1,281 @@
+//! Small building blocks shared by the viewer's panels.
+//!
+//! The visual language follows LearnHarness: chrome is set in a monospace
+//! face on a 4 pixel grid, panels are rounded cards with a hairline border
+//! and a soft shadow floating over the canvas, and titles use a bold serif.
+//! Every function here takes the active [`Theme`] explicitly, since gpui
+//! elements are plain values with no inherited theme context.
+//!
+//! Sizes come from a fixed type scale ([`TEXT_XS`] to [`TEXT_XL`]) and a
+//! radius scale of 4, 8 and 12 pixels, so panels built from these pieces line
+//! up with each other.
+
+use gpui::prelude::*;
+use gpui::{
+    AnyView, App, BoxShadow, Div, FontWeight, Pixels, SharedString, Stateful, Window, div, point,
+    px, svg,
+};
+
+use crate::assets::{Icon, TITLE_FONT_FAMILY};
+use crate::theme::{Theme, with_alpha};
+
+/// Labels, badges and key hints.
+pub const TEXT_XS: Pixels = px(11.0);
+/// Secondary text and list rows.
+pub const TEXT_SM: Pixels = px(12.5);
+/// Body text.
+pub const TEXT_BASE: Pixels = px(14.0);
+/// Emphasized body text.
+pub const TEXT_LG: Pixels = px(16.0);
+/// Titles.
+pub const TEXT_XL: Pixels = px(20.0);
+
+/// Distance between floating cards and the window edge, and between cards.
+pub const GAP: f32 = 12.0;
+
+/// The font families the interface uses, resolved against what is installed.
+#[derive(Clone, Debug)]
+pub struct Fonts {
+    /// Monospace face for chrome: labels, buttons, list rows.
+    pub ui: SharedString,
+    /// Proportional face for prose, such as proposition statements.
+    pub prose: SharedString,
+    /// Bold serif face for titles.
+    pub title: SharedString,
+}
+
+impl Fonts {
+    /// Picks the interface fonts from those available to `cx`'s text system.
+    ///
+    /// The monospace face is JetBrains Mono if installed under any of its
+    /// usual family names, and the platform's default monospace face
+    /// otherwise. The title face is [`TITLE_FONT_FAMILY`], which must already
+    /// be registered (see [`crate::assets::TITLE_FONT`]).
+    pub fn resolve(cx: &App) -> Self {
+        let installed = cx.text_system().all_font_names();
+        let ui = [
+            "JetBrains Mono",
+            "JetBrainsMono Nerd Font",
+            "JetBrainsMono NF",
+        ]
+        .into_iter()
+        .find(|want| installed.iter().any(|have| have == want))
+        .unwrap_or("monospace");
+        Self {
+            ui: ui.into(),
+            prose: ".SystemUIFont".into(),
+            title: TITLE_FONT_FAMILY.into(),
+        }
+    }
+}
+
+/// Returns a floating card: a rounded, bordered panel with a drop shadow.
+///
+/// The card occludes the canvas beneath it, so clicks, scrolling and hover
+/// over the card never reach the graph.
+pub fn card(theme: &Theme) -> Div {
+    div()
+        .occlude()
+        .rounded(px(12.0))
+        .border_1()
+        .border_color(theme.border)
+        .bg(theme.card)
+        .shadow(vec![
+            BoxShadow {
+                color: theme.shadow,
+                offset: point(px(0.0), px(8.0)),
+                blur_radius: px(24.0),
+                spread_radius: px(-4.0),
+                inset: false,
+            },
+            BoxShadow {
+                color: gpui::hsla(0.0, 0.0, 0.0, theme.shadow.a * 0.5),
+                offset: point(px(0.0), px(1.0)),
+                blur_radius: px(3.0),
+                spread_radius: px(0.0),
+                inset: false,
+            },
+        ])
+}
+
+/// Returns `icon` drawn `size` pixels square in `color`.
+pub fn icon(icon: Icon, size: f32, color: impl Into<gpui::Hsla>) -> gpui::Svg {
+    svg()
+        .path(icon.path())
+        .flex_none()
+        .size(px(size))
+        .text_color(color.into())
+}
+
+/// Returns a square, icon-only button.
+///
+/// A disabled button is drawn faded and ignores the pointer, but click
+/// handlers attached by the caller still run; callers either skip attaching
+/// them or make the action a no-op when disabled. A `toggled` button is drawn
+/// in the accent color, for controls with an on state.
+pub fn icon_button(
+    id: impl Into<gpui::ElementId>,
+    glyph: Icon,
+    enabled: bool,
+    toggled: bool,
+    theme: &Theme,
+) -> Stateful<Div> {
+    let color = if !enabled {
+        with_alpha(theme.text_faint, 0.5)
+    } else if toggled {
+        theme.accent.into()
+    } else {
+        theme.text_muted.into()
+    };
+    let hover_text = if toggled { theme.accent } else { theme.text };
+    let hover_bg = theme.hover;
+    // An SVG takes its color from its own style only, never from its parent,
+    // so the button's hover state reaches the icon through a hover group.
+    let group: SharedString = "icon-button".into();
+    div()
+        .id(id)
+        .group(group.clone())
+        .flex_none()
+        .size(px(28.0))
+        .flex()
+        .items_center()
+        .justify_center()
+        .rounded(px(8.0))
+        .when(toggled, |d| d.bg(with_alpha(theme.accent, 0.14)))
+        .when(enabled, |d| {
+            d.cursor_pointer().hover(move |s| s.bg(hover_bg))
+        })
+        .child(
+            svg()
+                .path(glyph.path())
+                .size(px(16.0))
+                .text_color(color)
+                .when(enabled, |s| {
+                    s.group_hover(group, move |s| s.text_color(hover_text))
+                }),
+        )
+}
+
+/// Returns a thin vertical rule for separating groups of toolbar buttons.
+pub fn divider(theme: &Theme) -> Div {
+    div()
+        .flex_none()
+        .w(px(1.0))
+        .h(px(16.0))
+        .mx_1()
+        .bg(theme.border)
+}
+
+/// Returns a key hint, such as `ctrl-k`, styled like a keycap.
+pub fn kbd(keys: &'static str, theme: &Theme, fonts: &Fonts) -> Div {
+    div()
+        .flex_none()
+        .px(px(5.0))
+        .h(px(18.0))
+        .flex()
+        .items_center()
+        .rounded(px(4.0))
+        .border_1()
+        .border_color(theme.border)
+        .bg(theme.field)
+        .font_family(fonts.ui.clone())
+        .text_size(TEXT_XS)
+        .text_color(theme.text_faint)
+        .child(keys)
+}
+
+/// Returns a small rounded count badge.
+pub fn badge(text: impl Into<SharedString>, theme: &Theme) -> Div {
+    div()
+        .flex_none()
+        .px(px(6.0))
+        .h(px(18.0))
+        .flex()
+        .items_center()
+        .rounded_full()
+        .bg(with_alpha(theme.text_faint, 0.14))
+        .text_size(TEXT_XS)
+        .text_color(theme.text_muted)
+        .child(text.into())
+}
+
+/// Returns a colored dot, the marker for a node's role in the graph.
+pub fn dot(color: impl Into<gpui::Hsla>, size: f32) -> Div {
+    div()
+        .flex_none()
+        .size(px(size))
+        .rounded_full()
+        .bg(color.into())
+}
+
+/// Returns an uppercase section label, as used for headings inside cards.
+pub fn label(text: &'static str, theme: &Theme) -> Div {
+    div()
+        .text_size(TEXT_XS)
+        .font_weight(FontWeight::SEMIBOLD)
+        .text_color(theme.text_faint)
+        .child(text.to_uppercase())
+}
+
+/// Returns a title set in the bold serif face.
+pub fn title(text: impl Into<SharedString>, size: Pixels, theme: &Theme, fonts: &Fonts) -> Div {
+    div()
+        .font_family(fonts.title.clone())
+        .font_weight(FontWeight::BOLD)
+        .text_size(size)
+        .line_height(size * 1.25)
+        .text_color(theme.text)
+        .child(text.into())
+}
+
+/// A tooltip: a short description with an optional key hint.
+pub struct Tooltip {
+    text: SharedString,
+    keys: Option<&'static str>,
+    theme: Theme,
+    fonts: Fonts,
+}
+
+impl Render for Tooltip {
+    fn render(&mut self, _window: &mut Window, _cx: &mut gpui::Context<Self>) -> impl IntoElement {
+        let theme = &self.theme;
+        // Tooltips are drawn in a separate layer from the card that owns
+        // them, so they do not inherit its font and must set their own.
+        card(theme)
+            .rounded(px(8.0))
+            .px_2()
+            .py_1()
+            .flex()
+            .items_center()
+            .gap_2()
+            .font_family(self.fonts.ui.clone())
+            .text_size(TEXT_XS)
+            .text_color(theme.text)
+            .child(self.text.clone())
+            .when_some(self.keys, |d, keys| d.child(kbd(keys, theme, &self.fonts)))
+    }
+}
+
+/// Returns a tooltip builder for gpui's
+/// [`tooltip`](gpui::StatefulInteractiveElement::tooltip) method.
+pub fn tooltip(
+    text: impl Into<SharedString>,
+    keys: Option<&'static str>,
+    theme: &Theme,
+    fonts: &Fonts,
+) -> impl Fn(&mut Window, &mut App) -> AnyView + 'static {
+    let text = text.into();
+    let theme = *theme;
+    let fonts = fonts.clone();
+    move |_window, cx| {
+        let text = text.clone();
+        let fonts = fonts.clone();
+        cx.new(|_| Tooltip {
+            text,
+            keys,
+            theme,
+            fonts,
+        })
+        .into()
+    }
+}

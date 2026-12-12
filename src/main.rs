@@ -1,20 +1,19 @@
-//! Offline viewer for LearnHarness knowledge graphs.
+//! The `chainview` command: opens the viewer, or with `--check` prints load
+//! and search statistics without opening a window.
 
-mod data;
-mod graph_view;
-mod search;
-mod theme;
-mod viewer;
-
+use std::borrow::Cow;
 use std::path::PathBuf;
 use std::process::ExitCode;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use gpui::{App, AppContext as _, Bounds, TitlebarOptions, WindowBounds, WindowOptions, px, size};
 
-use data::Graph;
-use search::SearchIndex;
-use viewer::Viewer;
+use chainview::assets::{Assets, TITLE_FONT};
+use chainview::data::{self, Graph};
+use chainview::graph_view::Regions;
+use chainview::search::SearchIndex;
+use chainview::ui::Fonts;
+use chainview::viewer::Viewer;
 
 const USAGE: &str = "\
 usage: chainview [--check] [PATH]
@@ -65,34 +64,48 @@ fn main() -> ExitCode {
         return ExitCode::SUCCESS;
     }
 
-    gpui_platform::application().run(move |cx: &mut App| {
-        let bounds = Bounds::centered(None, size(px(1480.0), px(920.0)), cx);
-        let options = WindowOptions {
-            window_bounds: Some(WindowBounds::Windowed(bounds)),
-            titlebar: Some(TitlebarOptions {
-                title: Some("chainview".into()),
-                ..Default::default()
-            }),
-            app_id: Some("chainview".into()),
-            ..Default::default()
-        };
-        let opened = cx.open_window(options, move |window, cx| {
-            cx.new(|cx| Viewer::new(graph, window, cx))
-        });
-        cx.spawn(async move |cx| {
-            if let Err(e) = opened.await {
-                eprintln!("chainview: could not open window: {e:#}");
-                cx.update(|cx| cx.quit());
+    gpui_platform::application()
+        .with_assets(Assets)
+        .run(move |cx: &mut App| {
+            // A missing title font is cosmetic: titles fall back to the
+            // default face, so report it and carry on.
+            if let Err(e) = cx.text_system().add_fonts(vec![Cow::Borrowed(TITLE_FONT)]) {
+                eprintln!("chainview: could not load the title font: {e:#}");
             }
-        })
-        .detach();
-        cx.activate(true);
-    });
+            let fonts = Fonts::resolve(cx);
+            let bounds = Bounds::centered(None, size(px(1480.0), px(920.0)), cx);
+            let options = WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(bounds)),
+                titlebar: Some(TitlebarOptions {
+                    title: Some("chainview".into()),
+                    ..Default::default()
+                }),
+                app_id: Some("chainview".into()),
+                ..Default::default()
+            };
+            let opened = cx.open_window(options, move |window, cx| {
+                cx.new(|cx| Viewer::new(graph, fonts, window, cx))
+            });
+            cx.spawn(async move |cx| {
+                if let Err(e) = opened.await {
+                    eprintln!("chainview: could not open window: {e:#}");
+                    cx.update(|cx| cx.quit());
+                }
+            })
+            .detach();
+            cx.activate(true);
+        });
     ExitCode::SUCCESS
 }
 
-fn run_check(graph: &Graph, load_time: std::time::Duration) {
+/// Prints what was loaded from `graph` and how fast searching it is.
+///
+/// The search benchmark replays typing: for about 20 nodes spread through
+/// the graph, it queries every prefix (up to 6 characters) of the node's name
+/// with whitespace removed, as a user typing that name would.
+fn run_check(graph: &Graph, load_time: Duration) {
     let multi = graph.chains.iter().filter(|c| c.premises.len() > 1).count();
+    let titled = graph.chats.iter().filter(|c| c.title.is_some()).count();
     println!("graph:      {}", graph.dir.display());
     println!(
         "loaded:     {} propositions, {} chains ({} multi-premise) in {:.1} ms",
@@ -101,12 +114,40 @@ fn run_check(graph: &Graph, load_time: std::time::Duration) {
         multi,
         load_time.as_secs_f64() * 1000.0
     );
+    println!(
+        "chats:      {} ({} titled), {} propositions without a chat",
+        graph.chats.len(),
+        titled,
+        graph.orphans.len()
+    );
+    for chat in &graph.chats {
+        println!(
+            "            {:>4}  {}",
+            chat.nodes.len(),
+            chat.display_title()
+        );
+    }
     if graph.unplaced > 0 {
         println!(
             "positions:  {} propositions had no stored position",
             graph.unplaced
         );
     }
+
+    let start = Instant::now();
+    let regions = Regions::new(graph);
+    let points: usize = regions
+        .regions
+        .iter()
+        .flat_map(|r| r.body.iter().chain(&r.halo))
+        .map(Vec::len)
+        .sum();
+    println!(
+        "regions:    {} traced ({} outline points) in {:.1} ms",
+        regions.regions.len(),
+        points,
+        start.elapsed().as_secs_f64() * 1000.0
+    );
 
     let start = Instant::now();
     let mut index = SearchIndex::new(graph);
@@ -134,6 +175,7 @@ fn run_check(graph: &Graph, load_time: std::time::Duration) {
     for q in &probes {
         let start = Instant::now();
         let hits = index.query(graph, q);
+        // Keep the optimizer from discarding the query as unused.
         std::hint::black_box(hits);
         let ms = start.elapsed().as_secs_f64() * 1000.0;
         worst = worst.max(ms);
