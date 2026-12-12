@@ -1,0 +1,8 @@
+version: 2
+updates:
+  # Keep workflow actions current. Cargo dependencies are left to manual
+  # updates: gpui moves fast and needs the pinned nightly bumped with it.
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: monthly
