@@ -11,8 +11,9 @@ search over every proposition, grouped by the chat it came from.
 
 Built for looking things up fast, for example during an open-book exam:
 
-- Search matches names, statements and alternative phrasings, and shows
-  the matching part of each statement.
+- Search matches names, statements and alternative phrasings, shows the
+  matching part of each statement, and can be narrowed to a chat or an
+  exact phrase.
 - The number keys walk from a proposition to its premises and conclusions.
 - `ctrl-r` finds the chain of reasoning between two propositions.
 - `ctrl-d` pins a proposition to the top of the sidebar, kept between runs.
@@ -76,6 +77,22 @@ graph directory, and chat titles from `../chats/<chat id>.json`. To view a
 graph from another machine, copy those three files into a directory and pass
 it as `PATH`; add the chat files in a `chats` directory beside or inside it
 to get chat titles, which otherwise fall back to chat ids.
+
+## Search
+
+Search is fuzzy: the typed characters must appear in order, not
+necessarily together, and case is ignored unless the query has a capital
+letter. Words can be combined, and these forms narrow a search:
+
+| Form              | Matches                                          |
+|-------------------|--------------------------------------------------|
+| `in:sched`        | only propositions from chats whose title contains "sched"; `in:"two words"` for spaces; several `in:` terms widen |
+| `"round robin"`   | the exact phrase                                 |
+| `'word`           | the exact word                                   |
+| `^word` / `word$` | names or statements starting / ending with it   |
+| `!word`           | excludes matches containing it                   |
+
+`in:` on its own lists every proposition in the matching chats.
 
 ## Keys
 

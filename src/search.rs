@@ -6,6 +6,10 @@
 //! alone, and its name, statement and phrasings joined together. A match in
 //! the name is weighted above one that only occurs in the longer text, which
 //! keeps short, exact labels at the top of the results.
+//!
+//! Queries are parsed by [`parse_query`] first, which adds two forms to
+//! nucleo's own syntax: `in:<chat>` limits results to matching chats, and
+//! `"..."` matches a phrase exactly.
 
 use std::ops::Range;
 
@@ -98,8 +102,11 @@ impl SearchIndex {
     /// broken in favor of shorter names. At most [`MAX_HITS`] hits are
     /// returned. Each hit records where the query matched, for highlighting.
     ///
-    /// A blank `query` instead returns every node, sorted case-insensitively
-    /// by name, with no limit.
+    /// The query is first split by [`parse_query`]: `in:` terms keep only
+    /// nodes with a chat whose title contains one of them (ignoring case),
+    /// and quoted phrases must match exactly. A query with nothing left to
+    /// match returns every allowed node, sorted case-insensitively by name,
+    /// with no limit.
     ///
     /// This scans every node, so it costs `O(n)` matcher calls per query.
     ///
@@ -136,11 +143,21 @@ impl SearchIndex {
     /// # Ok::<(), anyhow::Error>(())
     /// ```
     pub fn query(&mut self, graph: &Graph, query: &str) -> Vec<Hit> {
-        if query.trim().is_empty() {
+        let parsed = parse_query(query);
+        let allowed = |ix: usize| {
+            parsed.chats.is_empty()
+                || graph.nodes[ix].chats.iter().any(|&c| {
+                    let title = graph.chats[c].display_title().to_lowercase();
+                    parsed.chats.iter().any(|f| title.contains(f.as_str()))
+                })
+        };
+        if parsed.pattern.trim().is_empty() {
             return self
                 .alphabetical
                 .iter()
-                .map(|&node| Hit {
+                .copied()
+                .filter(|&ix| allowed(ix))
+                .map(|node| Hit {
                     node,
                     name_ranges: Vec::new(),
                     statement_ranges: Vec::new(),
@@ -149,9 +166,12 @@ impl SearchIndex {
                 .collect();
         }
 
-        let pattern = Pattern::parse(query, CaseMatching::Smart, Normalization::Smart);
+        let pattern = Pattern::parse(&parsed.pattern, CaseMatching::Smart, Normalization::Smart);
         let mut scored: Vec<(u32, usize)> = Vec::new();
         for ix in 0..self.names.len() {
+            if !allowed(ix) {
+                continue;
+            }
             let name = pattern
                 .score(self.names[ix].slice(..), &mut self.matcher)
                 .map(|s| s.saturating_mul(3) / 2);
@@ -205,6 +225,95 @@ impl SearchIndex {
             })
             .collect()
     }
+}
+
+/// A search query split into the text to match and its chat filters.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Query {
+    /// The text to match, in nucleo's pattern syntax.
+    pub pattern: String,
+    /// Chat filters from `in:` terms, lowercased.
+    pub chats: Vec<String>,
+}
+
+/// Splits a search box query into the text to match and chat filters.
+///
+/// Terms are separated by whitespace outside double quotes:
+///
+/// - `in:<text>` or `in:"<text>"` becomes a chat filter.
+/// - `"<phrase>"` becomes an exact, case-insensitive substring match for the
+///   whole phrase (nucleo's `'` form with escaped spaces); `!"<phrase>"`
+///   excludes it.
+/// - Everything else is passed to nucleo as written, so its own syntax
+///   still works: `'word` exact, `^prefix`, `suffix$`, `!exclude`.
+///
+/// An unterminated quote runs to the end of the query.
+///
+/// # Examples
+///
+/// ```
+/// use chainview::search::parse_query;
+///
+/// let q = parse_query(r#"in:sched "round robin" quantum"#);
+/// assert_eq!(q.chats, ["sched"]);
+/// assert_eq!(q.pattern, r"'round\ robin quantum");
+///
+/// let q = parse_query(r#"in:"Page Tables" !"huge page"#);
+/// assert_eq!(q.chats, ["page tables"]);
+/// assert_eq!(q.pattern, r"!'huge\ page");
+/// ```
+pub fn parse_query(raw: &str) -> Query {
+    let mut query = Query::default();
+    let mut parts: Vec<String> = Vec::new();
+    let mut chars = raw.chars().peekable();
+    loop {
+        while chars.next_if(|c| c.is_whitespace()).is_some() {}
+        if chars.peek().is_none() {
+            break;
+        }
+        // Read one term, keeping track of whether any of it was quoted.
+        let mut prefix = String::new();
+        let mut quoted: Option<String> = None;
+        while let Some(&c) = chars.peek() {
+            if c.is_whitespace() {
+                break;
+            }
+            chars.next();
+            if c == '"' {
+                let mut phrase = String::new();
+                for c in chars.by_ref() {
+                    if c == '"' {
+                        break;
+                    }
+                    phrase.push(c);
+                }
+                quoted.get_or_insert_default().push_str(&phrase);
+            } else if quoted.is_some() {
+                // Text right after a closing quote belongs to the phrase.
+                quoted.get_or_insert_default().push(c);
+            } else {
+                prefix.push(c);
+            }
+        }
+        if let Some(chat) = prefix.strip_prefix("in:") {
+            let chat = format!("{chat}{}", quoted.unwrap_or_default());
+            if !chat.trim().is_empty() {
+                query.chats.push(chat.trim().to_lowercase());
+            }
+            continue;
+        }
+        match quoted {
+            Some(phrase) if !phrase.trim().is_empty() => {
+                let escaped = phrase.split_whitespace().collect::<Vec<_>>().join("\\ ");
+                let negate = if prefix == "!" { "!" } else { "" };
+                parts.push(format!("{negate}'{escaped}"));
+            }
+            Some(_) => {}
+            None => parts.push(prefix),
+        }
+    }
+    query.pattern = parts.join(" ");
+    query
 }
 
 /// Returns the byte ranges of `text` where `pattern` matches its prepared
@@ -304,6 +413,28 @@ fn char_indices_to_ranges(text: &str, indices: &mut [u32]) -> Vec<Range<usize>> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn quoted_phrase_matches_only_adjacent_words() {
+        let pattern = Pattern::parse(
+            &parse_query("\"page table\"").pattern,
+            CaseMatching::Smart,
+            Normalization::Smart,
+        );
+        let mut matcher = Matcher::new(Config::DEFAULT);
+        let mut score = |text: &str| {
+            let haystack = Utf32String::from(text);
+            pattern.score(haystack.slice(..), &mut matcher)
+        };
+        assert!(score("a two-level page table").is_some());
+        assert!(score("page frames and a table").is_none());
+    }
+
+    #[test]
+    fn empty_filters_and_phrases_are_dropped() {
+        assert_eq!(parse_query("in: \"\" kernel").pattern, "kernel");
+        assert!(parse_query("in: \"\" kernel").chats.is_empty());
+    }
 
     #[test]
     fn ranges_merge_and_respect_utf8() {

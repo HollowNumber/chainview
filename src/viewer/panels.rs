@@ -221,7 +221,13 @@ impl Viewer {
                 1 => "1 match".to_string(),
                 n => format!("{n} matches"),
             };
-            Some(format!("{what} \u{b7} {ms:.1} ms"))
+            let filters = crate::search::parse_query(&self.query).chats;
+            let scope = if filters.is_empty() {
+                String::new()
+            } else {
+                format!(" in chats matching {}", filters.join(" or "))
+            };
+            Some(format!("{what}{scope} \u{b7} {ms:.1} ms"))
         } else {
             let chats = self.graph.chats.len();
             (chats > 0).then(|| {
@@ -1379,6 +1385,10 @@ impl Viewer {
                             .child("Select a proposition to trace the chains around it."),
                     )
                     .child(line(&["ctrl-k"], "Search"))
+                    .child(line(
+                        &["in:chat", "\"phrase\""],
+                        "Filter by chat, exact phrase",
+                    ))
                     .child(line(&["up", "down"], "Move through the list"))
                     .child(line(&["enter"], "Open, or frame selection"))
                     .child(line(&["esc"], "Clear search, deselect"))
