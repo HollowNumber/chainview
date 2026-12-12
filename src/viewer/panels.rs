@@ -735,6 +735,11 @@ impl Viewer {
             .child(label("Proposition", &theme))
             .child(div().flex_1())
             .child(
+                icon_button("copy", Icon::Copy, true, false, &theme)
+                    .tooltip(tooltip("Copy proposition", Some("ctrl-c"), &theme, fonts))
+                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.copy_proposition(cx))),
+            )
+            .child(
                 icon_button("deselect", Icon::X, true, false, &theme)
                     .tooltip(tooltip("Deselect", Some("esc"), &theme, fonts))
                     .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.clear_selection(cx))),
@@ -941,7 +946,34 @@ impl Viewer {
                     this.set_trace_depth(depth + 1, cx)
                 })),
             );
-        let mut derivation = section("Derivation", None, Some(stepper.into_any_element()), &theme);
+        let controls = div()
+            .flex()
+            .items_center()
+            .gap_1()
+            .child(
+                icon_button(
+                    "copy-derivation",
+                    Icon::Copy,
+                    !self.tree.is_empty(),
+                    false,
+                    &theme,
+                )
+                .size(px(24.0))
+                .tooltip(tooltip(
+                    "Copy as Markdown",
+                    Some("ctrl-shift-c"),
+                    &theme,
+                    fonts,
+                ))
+                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.copy_derivation(cx))),
+            )
+            .child(stepper);
+        let mut derivation = section(
+            "Derivation",
+            None,
+            Some(controls.into_any_element()),
+            &theme,
+        );
         if self.tree.is_empty() {
             derivation = derivation.child(muted("Nothing to trace.", &theme));
         }
@@ -1179,6 +1211,8 @@ impl Viewer {
                     .child(line(&["esc"], "Clear search, deselect"))
                     .child(line(&["alt-left", "alt-right"], "Back, forward"))
                     .child(line(&["1-9"], "Jump to a linked proposition"))
+                    .child(line(&["ctrl-c"], "Copy proposition"))
+                    .child(line(&["ctrl-shift-c"], "Copy derivation"))
                     .child(line(&["ctrl-0"], "Fit whole graph"))
                     .child(line(&["ctrl-b"], "Toggle sidebar"))
                     .child(line(&["ctrl-g"], "Toggle chat regions"))
@@ -1239,6 +1273,15 @@ impl Viewer {
                     .child(div().flex_none().w(px(1.0)).h(px(14.0)).bg(theme.border))
             })
             .child(div().min_w_0().truncate().child(stats))
+            .when_some(self.flash.clone(), |d, flash| {
+                d.child(
+                    div()
+                        .flex_none()
+                        .whitespace_nowrap()
+                        .text_color(theme.accent)
+                        .child(flash),
+                )
+            })
             .when(graph.unplaced > 0, |d| {
                 d.child(
                     div()

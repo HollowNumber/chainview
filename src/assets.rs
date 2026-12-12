@@ -56,11 +56,13 @@ pub enum Icon {
     Keyboard,
     /// Stacked sheets, for showing or hiding the chat regions.
     Layers,
+    /// Two overlapping sheets, for copying to the clipboard.
+    Copy,
 }
 
 impl Icon {
     /// Every icon, in declaration order.
-    pub const ALL: [Icon; 15] = [
+    pub const ALL: [Icon; 16] = [
         Icon::ChevronLeft,
         Icon::ChevronRight,
         Icon::ChevronDown,
@@ -76,6 +78,7 @@ impl Icon {
         Icon::Chat,
         Icon::Keyboard,
         Icon::Layers,
+        Icon::Copy,
     ];
 
     /// Returns the asset path gpui uses to look the icon up.
@@ -104,6 +107,7 @@ impl Icon {
             Icon::Chat => "icons/chat.svg",
             Icon::Keyboard => "icons/keyboard.svg",
             Icon::Layers => "icons/layers.svg",
+            Icon::Copy => "icons/copy.svg",
         }
     }
 
@@ -144,6 +148,9 @@ impl Icon {
             Icon::Chat => {
                 svg!(r#"<path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/>"#)
             }
+            Icon::Copy => svg!(
+                r#"<rect x="9" y="9" width="12" height="12" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/>"#
+            ),
             Icon::Layers => svg!(
                 r#"<path d="m12 3 9 4.5-9 4.5-9-4.5z"/><path d="m3 12 9 4.5 9-4.5M3 16.5 12 21l9-4.5"/>"#
             ),

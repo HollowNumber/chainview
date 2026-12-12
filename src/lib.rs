@@ -12,6 +12,8 @@
 //!
 //! - [`data`] finds and merges the ledgers into a [`data::Graph`].
 //! - [`search`] indexes the graph's text for fuzzy search.
+//! - [`export`] renders propositions and derivations as Markdown for the
+//!   clipboard.
 //! - [`graph_view`] holds the camera, the selection highlight and the canvas
 //!   painter.
 //! - [`viewer`] is the window: state, input handling and the panels around
@@ -25,6 +27,7 @@
 
 pub mod assets;
 pub mod data;
+pub mod export;
 pub mod graph_view;
 pub mod search;
 pub mod theme;

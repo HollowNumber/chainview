@@ -32,12 +32,13 @@ use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use gpui::{
-    Bounds, Context, FocusHandle, KeyDownEvent, ListAlignment, ListOffset, ListState, MouseButton,
-    MouseDownEvent, MouseMoveEvent, PinchEvent, Pixels, Point, ScrollDelta, ScrollEvent,
-    ScrollHandle, Window, point, px,
+    Bounds, ClipboardItem, Context, FocusHandle, KeyDownEvent, ListAlignment, ListOffset,
+    ListState, MouseButton, MouseDownEvent, MouseMoveEvent, PinchEvent, Pixels, Point, ScrollDelta,
+    ScrollEvent, ScrollHandle, SharedString, Window, point, px,
 };
 
 use crate::data::Graph;
+use crate::export;
 use crate::graph_view::{self, Camera, Highlight, Insets, Regions};
 use crate::search::{Hit, SearchIndex};
 use crate::theme::{Theme, ThemeKind};
@@ -184,6 +185,10 @@ pub struct Viewer {
     regions: Rc<Regions>,
     /// Whether chat regions are drawn on the canvas.
     show_regions: bool,
+    /// A short confirmation shown in the status pill, such as after a copy.
+    flash: Option<SharedString>,
+    /// Incremented for every flash, so a timer only clears its own.
+    flash_id: u64,
 }
 
 impl Viewer {
@@ -238,6 +243,8 @@ impl Viewer {
             help_open: true,
             regions,
             show_regions: true,
+            flash: None,
+            flash_id: 0,
         };
         viewer.rebuild_rows();
         viewer
@@ -471,6 +478,46 @@ impl Viewer {
         }
     }
 
+    /// Shows `message` in the status pill for a moment.
+    fn flash(&mut self, message: impl Into<SharedString>, cx: &mut Context<Self>) {
+        self.flash = Some(message.into());
+        self.flash_id += 1;
+        let id = self.flash_id;
+        cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(1600))
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                // A newer flash replaced this one and owns the clearing.
+                if this.flash_id == id {
+                    this.flash = None;
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    /// Copies the selected proposition to the clipboard as Markdown.
+    fn copy_proposition(&mut self, cx: &mut Context<Self>) {
+        if let Some(sel) = self.selected {
+            let text = export::proposition(&self.graph.nodes[sel]);
+            cx.write_to_clipboard(ClipboardItem::new_string(text));
+            self.flash("Copied proposition", cx);
+        }
+    }
+
+    /// Copies the selected proposition's derivation, to the current trace
+    /// depth, to the clipboard as a Markdown outline.
+    fn copy_derivation(&mut self, cx: &mut Context<Self>) {
+        if let Some(sel) = self.selected {
+            let text = export::derivation(&self.graph, sel, self.trace_depth);
+            cx.write_to_clipboard(ClipboardItem::new_string(text));
+            self.flash("Copied derivation", cx);
+        }
+    }
+
     fn toggle_regions(&mut self, cx: &mut Context<Self>) {
         self.show_regions = !self.show_regions;
         cx.notify();
@@ -684,6 +731,13 @@ impl Viewer {
             true
         } else if ctrl && key == "t" {
             self.toggle_theme(cx);
+            true
+        } else if ctrl && matches!(key, "c" | "C") && self.selected.is_some() {
+            if m.shift {
+                self.copy_derivation(cx);
+            } else {
+                self.copy_proposition(cx);
+            }
             true
         } else if let Some(n) = digit(key).filter(|_| m.alt && !ctrl) {
             // Alt-digits work from the search field too, where plain digits
