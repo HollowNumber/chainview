@@ -133,3 +133,8 @@ include the documentation examples.
 The release workflow checks that the tag is on `main` and matches the
 `Cargo.toml` version, builds the binary, and publishes a GitHub release with
 the archive, its SHA-256 checksum and generated release notes.
+
+## License
+
+MIT, see [LICENSE](LICENSE). The bundled CMU Serif font is under the SIL Open
+Font License.
