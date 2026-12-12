@@ -61,6 +61,8 @@ pub struct GraphState {
     /// the user first expands or collapses a group, so new graphs get the
     /// default layout.
     pub expanded: Option<Vec<String>>,
+    /// Ledger ids of the pinned propositions, in the order they were pinned.
+    pub pins: Vec<String>,
 }
 
 impl GraphState {

@@ -454,16 +454,19 @@ impl Viewer {
         let row = match row {
             ListRow::Group(g) => {
                 let collapsed = self.collapsed[g];
+                let pinned = g == self.pinned_group();
                 let chat = self.graph.chats.get(g);
                 let (title, untitled) = match chat {
                     Some(chat) => (chat.display_title().to_string(), chat.title.is_none()),
+                    None if pinned => ("Pinned".to_string(), false),
                     None => ("Without a chat".to_string(), true),
                 };
                 // The chat icon takes the chat's region color, tying the
                 // heading to its region on the canvas.
-                let marker = match chat {
-                    Some(chat) => theme.region_label(region_hue(&chat.id)),
-                    None => theme.text_faint.into(),
+                let (glyph, marker) = match chat {
+                    Some(chat) => (Icon::Chat, theme.region_label(region_hue(&chat.id))),
+                    None if pinned => (Icon::Pin, theme.accent.into()),
+                    None => (Icon::Chat, theme.text_faint.into()),
                 };
                 let fonts = self.fonts.clone();
                 let frame = chat.is_some().then(|| {
@@ -493,7 +496,7 @@ impl Viewer {
                         14.0,
                         theme.text_faint,
                     ))
-                    .child(icon(Icon::Chat, 13.0, marker))
+                    .child(icon(glyph, 13.0, marker))
                     .child(
                         div()
                             .flex_1()
@@ -562,6 +565,9 @@ impl Viewer {
                     .flatten()
                     .map(|t| SharedString::from(t.to_string()));
                 let is_selected = self.selected == Some(node);
+                // Pinned rows outside the pinned group carry a pin, so a
+                // pinned proposition is recognizable wherever it appears.
+                let pin_mark = self.pins.contains(&node) && group != Some(self.pinned_group());
                 base.py_1p5()
                     .pr_2()
                     .pl(px(if group.is_some() { 14.0 } else { 6.0 }))
@@ -601,6 +607,9 @@ impl Viewer {
                                             })
                                             .child(name),
                                     )
+                                    .when(pin_mark, |d| {
+                                        d.child(icon(Icon::Pin, 11.0, theme.accent))
+                                    })
                                     .when_some(chat_tag, |d, tag| {
                                         d.child(
                                             div()
@@ -755,6 +764,17 @@ impl Viewer {
             .child(dot(theme.selected, 8.0))
             .child(label("Proposition", &theme))
             .child(div().flex_1())
+            .child({
+                let pinned = self.pins.contains(&sel);
+                icon_button("pin", Icon::Pin, true, pinned, &theme)
+                    .tooltip(tooltip(
+                        if pinned { "Unpin" } else { "Pin" },
+                        Some("ctrl-d"),
+                        &theme,
+                        fonts,
+                    ))
+                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.toggle_pin(cx)))
+            })
             .child(
                 icon_button(
                     "connect",
@@ -1333,6 +1353,7 @@ impl Viewer {
                     .child(line(&["alt-left", "alt-right"], "Back, forward"))
                     .child(line(&["1-9"], "Jump to a linked proposition"))
                     .child(line(&["ctrl-r"], "Find path to another"))
+                    .child(line(&["ctrl-d"], "Pin or unpin"))
                     .child(line(&["ctrl-c"], "Copy proposition"))
                     .child(line(&["ctrl-shift-c"], "Copy derivation"))
                     .child(line(&["ctrl-0"], "Fit whole graph"))

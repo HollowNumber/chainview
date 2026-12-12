@@ -46,6 +46,10 @@ use crate::state::{GraphState, State};
 use crate::theme::{Theme, ThemeKind};
 use crate::ui::{Fonts, GAP};
 
+/// The id under which the pinned group's expanded state is remembered. It
+/// does not clash with LearnHarness chat ids, which have no `@`.
+const PINNED_ID: &str = "@pinned";
+
 /// Width of the sidebar when the viewer opens, and after double-clicking
 /// its resize handle.
 const SIDEBAR_WIDTH: f32 = 320.0;
@@ -201,6 +205,8 @@ pub struct Viewer {
     state_path: Option<PathBuf>,
     /// Whether a failed save has been reported, so it is reported once.
     state_warned: bool,
+    /// Pinned nodes, in the order they were pinned.
+    pins: Vec<usize>,
 }
 
 impl Viewer {
@@ -224,7 +230,7 @@ impl Viewer {
         let hits = Rc::new(index.query(&graph, ""));
         let search_focus = cx.focus_handle();
         window.focus(&search_focus, cx);
-        let group_count = graph.chats.len() + 1;
+        let group_count = graph.chats.len() + 2;
         let regions = Rc::new(Regions::new(&graph));
         let mut viewer = Self {
             highlight: Rc::new(Highlight::compute(&graph, None, trace_depth)),
@@ -274,12 +280,21 @@ impl Viewer {
             state,
             state_path,
             state_warned: false,
+            pins: Vec::new(),
         };
         if let Some(expanded) = &saved.expanded {
             for g in 0..viewer.group_count() {
                 viewer.collapsed[g] = !expanded.iter().any(|id| id == viewer.group_id(g));
             }
         }
+        // Pins are the shortlist; they always start in view.
+        let pinned = viewer.pinned_group();
+        viewer.collapsed[pinned] = false;
+        viewer.pins = saved
+            .pins
+            .iter()
+            .filter_map(|id| viewer.graph.nodes.iter().position(|n| &n.id == id))
+            .collect();
         viewer.rebuild_rows();
         // Restore the selection without framing it: the first render fits
         // the whole graph, and a glide started now would be computed for a
@@ -296,8 +311,11 @@ impl Viewer {
     }
 
     /// Returns the id under which group `g` is remembered: its chat's id,
-    /// or [`GraphState::ORPHANS`].
+    /// [`GraphState::ORPHANS`], or [`PINNED_ID`].
     fn group_id(&self, g: usize) -> &str {
+        if g == self.pinned_group() {
+            return PINNED_ID;
+        }
         self.graph
             .chats
             .get(g)
@@ -319,9 +337,15 @@ impl Viewer {
             .filter(|&g| !self.collapsed[g])
             .map(|g| self.group_id(g).to_string())
             .collect();
+        let pins = self
+            .pins
+            .iter()
+            .map(|&n| self.graph.nodes[n].id.clone())
+            .collect();
         let saved = self.state.graph_mut(&self.graph.dir);
         saved.selected = selected;
         saved.expanded = Some(expanded);
+        saved.pins = pins;
         let Some(path) = &self.state_path else {
             return;
         };
@@ -358,15 +382,23 @@ impl Viewer {
         !self.query.trim().is_empty()
     }
 
-    /// Returns the number of groups, counting the group of nodes with no
-    /// chat even when it is empty.
+    /// Returns the number of groups: one per chat, then the nodes with no
+    /// chat, then the pinned nodes, counting the last two even when empty.
     fn group_count(&self) -> usize {
+        self.graph.chats.len() + 2
+    }
+
+    /// Returns the index of the group of pinned nodes.
+    fn pinned_group(&self) -> usize {
         self.graph.chats.len() + 1
     }
 
     /// Returns the nodes listed under group `g`: chat `g` for `g` below the
-    /// number of chats, and the nodes with no chat for the last group.
+    /// number of chats, then the nodes with no chat, then the pins.
     fn group_nodes(&self, g: usize) -> &[usize] {
+        if g == self.pinned_group() {
+            return &self.pins;
+        }
         match self.graph.chats.get(g) {
             Some(chat) => &chat.nodes,
             None => &self.graph.orphans,
@@ -396,7 +428,11 @@ impl Viewer {
                 group: None,
             }));
         } else {
-            for g in 0..self.group_count() {
+            // Pins come first: they are the propositions the user expects
+            // to need.
+            let pinned = self.pinned_group();
+            let order = std::iter::once(pinned).chain(0..pinned);
+            for g in order {
                 let nodes = self.group_nodes(g);
                 if nodes.is_empty() {
                     continue;
@@ -609,6 +645,25 @@ impl Viewer {
             cx.write_to_clipboard(ClipboardItem::new_string(text));
             self.flash("Copied derivation", cx);
         }
+    }
+
+    /// Pins the selection if it is not pinned, and unpins it if it is.
+    fn toggle_pin(&mut self, cx: &mut Context<Self>) {
+        let Some(sel) = self.selected else {
+            return;
+        };
+        let message = if let Some(i) = self.pins.iter().position(|&p| p == sel) {
+            self.pins.remove(i);
+            "Unpinned"
+        } else {
+            self.pins.push(sel);
+            "Pinned"
+        };
+        if !self.searching() {
+            self.rebuild_rows();
+        }
+        self.save_state();
+        self.flash(message, cx);
     }
 
     fn toggle_regions(&mut self, cx: &mut Context<Self>) {
@@ -927,6 +982,9 @@ impl Viewer {
             // Alt-digits work from the search field too, where plain digits
             // are typed into the query.
             self.jump(n, cx);
+            true
+        } else if ctrl && key == "d" {
+            self.toggle_pin(cx);
             true
         } else if ctrl && key == "g" {
             self.toggle_regions(cx);

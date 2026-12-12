@@ -15,6 +15,7 @@ Built for looking things up fast, for example during an open-book exam:
   the matching part of each statement.
 - The number keys walk from a proposition to its premises and conclusions.
 - `ctrl-r` finds the chain of reasoning between two propositions.
+- `ctrl-d` pins a proposition to the top of the sidebar, kept between runs.
 - `ctrl-c` copies a proposition, `ctrl-shift-c` its derivation, as
   Markdown ready to paste into an answer.
 
@@ -62,7 +63,7 @@ directory containing `data/graph`. By default chainview looks in
 (`~/.config/LearnHarness/data/graph`, `%APPDATA%\LearnHarness\data\graph`).
 
 The theme (once switched), sidebar, region and depth settings, and each
-graph's last selection and expanded chats are remembered between runs in
+graph's pins, last selection and expanded chats are remembered between runs in
 `$XDG_STATE_HOME/chainview/state.json` (by default
 `~/.local/state/chainview/state.json`; `%LOCALAPPDATA%\chainview` on
 Windows).
@@ -90,6 +91,7 @@ to get chat titles, which otherwise fall back to chat ids.
 | `1`-`9`                  | jump to the numbered premise or conclusion, on the canvas |
 | `alt-1`-`alt-9`          | the same, from anywhere                       |
 | `ctrl-r`                 | find the path to another proposition; pick it from the list or canvas |
+| `ctrl-d`                 | pin or unpin the selected proposition         |
 | `ctrl-c`                 | copy the selected proposition as Markdown     |
 | `ctrl-shift-c`           | copy its derivation as a Markdown outline     |
 | `backspace`              | back, on the canvas                           |
