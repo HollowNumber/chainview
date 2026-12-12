@@ -9,6 +9,15 @@ Offline, read-only viewer for LearnHarness knowledge graphs. It shows the
 saved layout, the reasoning chains around each proposition, and a fuzzy
 search over every proposition, grouped by the chat it came from.
 
+Built for looking things up fast, for example during an open-book exam:
+
+- Search matches names, statements and alternative phrasings, and shows
+  the matching part of each statement.
+- The number keys walk from a proposition to its premises and conclusions.
+- `ctrl-r` finds the chain of reasoning between two propositions.
+- `ctrl-c` copies a proposition, `ctrl-shift-c` its derivation, as
+  Markdown ready to paste into an answer.
+
 ## Install
 
 Download the archive for x86_64 Linux from the
@@ -70,8 +79,13 @@ to get chat titles, which otherwise fall back to chat ids.
 | `up` / `down`            | move through the list                         |
 | `left` / `right`         | collapse / expand a chat in the list          |
 | `enter`                  | open result or toggle chat; on the canvas, frame the selection |
-| `esc`                    | clear search, then leave it; on the canvas, deselect |
+| `esc`                    | clear search, then leave it; on the canvas, hide the path, then deselect |
 | `alt-left` / `alt-right` | back / forward                                |
+| `1`-`9`                  | jump to the numbered premise or conclusion, on the canvas |
+| `alt-1`-`alt-9`          | the same, from anywhere                       |
+| `ctrl-r`                 | find the path to another proposition; pick it from the list or canvas |
+| `ctrl-c`                 | copy the selected proposition as Markdown     |
+| `ctrl-shift-c`           | copy its derivation as a Markdown outline     |
 | `backspace`              | back, on the canvas                           |
 | `ctrl-0`                 | fit the whole graph                           |
 | `ctrl-=` / `ctrl--`      | zoom in / out                                 |
@@ -101,7 +115,8 @@ The theme follows the system's light or dark setting at startup: Catppuccin
 Latte for light, Frappé for dark.
 
 The selected proposition is orange, its derivation (to the depth set in the
-detail card) blue, and the conclusions it directly supports green. While a
+detail card) blue, and the conclusions it directly supports green. A path
+between two propositions is drawn in the theme's accent color. While a
 proposition is selected, everything else is dimmed.
 
 ## Fonts
