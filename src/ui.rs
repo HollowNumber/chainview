@@ -95,10 +95,16 @@ impl Fonts {
 /// Returns a floating card: a rounded, bordered panel with a drop shadow.
 ///
 /// The card occludes the canvas beneath it, so clicks, scrolling and hover
-/// over the card never reach the graph.
+/// over the card never reach the graph. For a card the pointer should pass
+/// through, use [`surface`].
 pub fn card(theme: &Theme) -> Div {
+    surface(theme).occlude()
+}
+
+/// Returns a panel styled like [`card`] that does not take the pointer:
+/// the canvas beneath keeps receiving hover and clicks.
+pub fn surface(theme: &Theme) -> Div {
     div()
-        .occlude()
         .rounded(u(12.0))
         .border_1()
         .border_color(theme.border)

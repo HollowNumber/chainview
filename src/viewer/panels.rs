@@ -1369,6 +1369,87 @@ impl Viewer {
             )
     }
 
+    // ---- Hover preview ----
+
+    /// Renders a card with the hovered node's name, chat and statement next
+    /// to it, or nothing if no node is hovered, the hovered node is already
+    /// shown in the detail card, or the canvas is being dragged.
+    ///
+    /// The card sits below and to the right of the node, flipping to the
+    /// other side near the window's right and bottom edges. It lets the
+    /// pointer through, so moving onto it does not end the hover.
+    fn render_hover_preview(&self, window: &Window) -> Option<Div> {
+        let node = self.hovered?;
+        if self.selected == Some(node) || self.drag.is_some() {
+            return None;
+        }
+        let bounds = self.canvas_bounds.get()?;
+        let theme = self.theme;
+        let n = &self.graph.nodes[node];
+        let [x, y] = self.camera.to_screen(n.pos, &bounds);
+        let vp = window.viewport_size();
+        let (vw, vh) = (f32::from(vp.width), f32::from(vp.height));
+        let s = self.ui_scale;
+        let width = 300.0;
+        let offset = 16.0 * s;
+        let chat = n
+            .chats
+            .first()
+            .map(|&c| self.graph.chats[c].display_title().to_string());
+        let card = ui::surface(&theme)
+            .absolute()
+            .w(u(width))
+            .px_3()
+            .py_2p5()
+            .flex()
+            .flex_col()
+            .gap_1()
+            .child(
+                div()
+                    .text_size(TEXT_SM)
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(theme.text)
+                    .child(SharedString::from(n.name.clone())),
+            )
+            .when_some(chat, |d, chat| {
+                d.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_1p5()
+                        .text_size(TEXT_XS)
+                        .text_color(theme.text_faint)
+                        .child(icon(
+                            Icon::Chat,
+                            11.0,
+                            theme.region_label(region_hue(&self.graph.chats[n.chats[0]].id)),
+                        ))
+                        .child(div().min_w_0().truncate().child(chat)),
+                )
+            })
+            .child(
+                div()
+                    .font_family(self.fonts.prose.clone())
+                    .text_size(TEXT_SM)
+                    .line_height(u(18.0))
+                    .text_color(theme.text_muted)
+                    .child(SharedString::from(n.statement.clone())),
+            );
+        // The card's height depends on the statement, so the vertical flip
+        // anchors its bottom edge instead of computing a top.
+        let card = if x + offset + width * s > vw - 8.0 {
+            card.right(px(vw - x + offset))
+        } else {
+            card.left(px(x + offset))
+        };
+        let card = if y > vh * 0.6 {
+            card.bottom(px(vh - y + offset))
+        } else {
+            card.top(px(y + offset))
+        };
+        Some(card)
+    }
+
     // ---- Status ----
 
     /// Renders the status pill with the color legend and graph statistics.
@@ -1512,6 +1593,8 @@ impl Render for Viewer {
             .child(self.render_toolbar(cx))
             .children(detail)
             .children(empty)
+            // Last, so it draws over the panels; it takes no pointer input.
+            .children(self.render_hover_preview(window))
     }
 }
 

@@ -105,6 +105,7 @@ to get chat titles, which otherwise fall back to chat ids.
 | arrows                   | pan, on the canvas                            |
 | drag, wheel              | pan, zoom                                     |
 | two-finger scroll        | pan                                           |
+| hover                    | preview a proposition's statement             |
 | click                    | select; on empty canvas, deselect             |
 | double-click             | select and frame                              |
 | drag sidebar edge        | resize the sidebar; double-click resets it    |
