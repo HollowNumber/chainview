@@ -327,12 +327,15 @@ impl Highlight {
 /// chat*, the first chat that asserted it, so regions never share nodes, and
 /// chats with fewer than [`MIN_REGION_SIZE`] nodes get no region.
 ///
-/// Each region is drawn as a blob: the outline of a smooth density field
-/// with a Gaussian bump on every member node. Nearby members melt into one
-/// rounded shape, a chat whose nodes sit in separate parts of the layout gets
-/// one blob per part, and a gap inside a cluster can show as a hole. Node
-/// positions never change while the viewer runs, so the outlines are traced
-/// once here and only transformed when painted.
+/// Each region is drawn as a solid blob. It starts as the outline of a
+/// smooth density field with a Gaussian bump on every member node, so nearby
+/// members melt into one rounded shape. That outline is then *closed*: grown
+/// outward, filled in, and shrunk back by the same amount, which bridges
+/// narrow gaps and bays between parts of the chat. Any hole left inside is
+/// filled too. A chat whose nodes sit in genuinely separate parts of the
+/// layout still gets one blob per part. Node positions never change while
+/// the viewer runs, so the outlines are traced once here and only
+/// transformed when painted.
 pub struct Regions {
     /// One region per chat with enough nodes, in [`Graph::chats`] order.
     pub regions: Vec<Region>,
@@ -344,11 +347,11 @@ pub struct Region {
     pub chat: usize,
     /// Hue of the region, in degrees (see [`crate::theme::region_hue`]).
     pub hue: f32,
-    /// Closed outlines of the blob's body, in world coordinates. Outlines
-    /// nested inside others are holes; fill with the even-odd rule.
-    pub body: Vec<Vec<[f32; 2]>>,
+    /// Closed outlines of the blob's body, one per separate part, in world
+    /// coordinates. They never nest or overlap.
+    pub body: Outlines,
     /// Closed outlines of the faint halo around the body, like `body`.
-    pub halo: Vec<Vec<[f32; 2]>>,
+    pub halo: Outlines,
     /// World-space bounding box of the halo, as `(min, max)`.
     pub bounds: ([f32; 2], [f32; 2]),
     /// Centroid of the member nodes, where the label goes.
@@ -359,11 +362,14 @@ pub struct Region {
 
 /// The fewest nodes a chat needs to get a region, as in LearnHarness.
 pub const MIN_REGION_SIZE: usize = 3;
-/// Density at which the blob's body ends. A lone node's bump reaches this
-/// level 1.2 bump widths from its center.
+/// Density at which the blob's body ends, before closing. A lone node's
+/// bump reaches this level 1.2 bump widths from its center.
 const BODY_LEVEL: f32 = 0.5;
-/// Density at which the halo ends, giving a soft margin outside the body.
-const HALO_LEVEL: f32 = 0.18;
+/// Radius of the closing, in bump widths. Gaps and bays narrower than twice
+/// this are filled; parts of a chat farther apart stay separate blobs.
+const CLOSE_RADIUS: f32 = 2.5;
+/// Width of the halo around the body, in bump widths.
+const HALO_MARGIN: f32 = 0.8;
 
 impl Regions {
     /// Computes the regions of `graph`.
@@ -391,15 +397,7 @@ impl Regions {
                     .iter()
                     .fold([0.0f32; 2], |acc, p| [acc[0] + p[0] / k, acc[1] + p[1] / k]);
                 let extent = points.iter().map(|p| dist(*p, center)).fold(0.0, f32::max);
-                let sigma = bump_width(&points);
-                let field = Field::sample(&points, sigma);
-                let smooth = |loops: Vec<Vec<[f32; 2]>>| -> Vec<Vec<[f32; 2]>> {
-                    // One round is enough at this grid resolution; a second
-                    // doubles the points for no visible gain.
-                    loops.into_iter().map(|l| chaikin(&l)).collect()
-                };
-                let halo = smooth(field.contours(HALO_LEVEL));
-                let body = smooth(field.contours(BODY_LEVEL));
+                let (body, halo) = trace_blob(&points, bump_width(&points));
                 let mut min = [f32::INFINITY; 2];
                 let mut max = [f32::NEG_INFINITY; 2];
                 for p in halo.iter().flatten() {
@@ -463,6 +461,22 @@ fn bump_width(points: &[[f32; 2]]) -> f32 {
     (median * 0.75).max(20.0)
 }
 
+/// Closed outlines in world coordinates, one point list per outline.
+pub type Outlines = Vec<Vec<[f32; 2]>>;
+
+/// Traces the body and halo outlines of the blob around `points`, whose
+/// bumps have standard deviation `sigma`. Returns `(body, halo)`.
+fn trace_blob(points: &[[f32; 2]], sigma: f32) -> (Outlines, Outlines) {
+    let field = Field::sample(points, sigma);
+    let mut body = field.mask(BODY_LEVEL);
+    field.close(&mut body, CLOSE_RADIUS * sigma / field.cell);
+    let halo = field.dilate(&body, HALO_MARGIN * sigma / field.cell);
+    // One round of corner cutting is enough at this grid resolution; a
+    // second doubles the points for no visible gain.
+    let smooth = |loops: Outlines| -> Outlines { loops.into_iter().map(|l| chaikin(&l)).collect() };
+    (smooth(field.outline(&body)), smooth(field.outline(&halo)))
+}
+
 /// A density field sampled on a regular grid.
 struct Field {
     /// World position of sample `(0, 0)`.
@@ -481,11 +495,11 @@ impl Field {
     /// Samples the sum of Gaussian bumps of standard deviation `sigma`
     /// centered on `points`.
     ///
-    /// The grid extends 3.5 `sigma` beyond the points on every side, where
-    /// every bump has fallen below the halo level, so all contours close
-    /// inside the grid.
+    /// The grid extends 6 `sigma` beyond the points on every side: room for
+    /// the body (1.2), the closing's growth (2.5) and the halo (0.8) with
+    /// margin to spare, so every outline closes inside the grid.
     fn sample(points: &[[f32; 2]], sigma: f32) -> Self {
-        let pad = sigma * 3.5;
+        let pad = sigma * 6.0;
         let mut min = [f32::INFINITY; 2];
         let mut max = [f32::NEG_INFINITY; 2];
         for p in points {
@@ -502,7 +516,8 @@ impl Field {
         let rows = ((max[1] - min[1]) / cell).ceil() as usize + 1;
         let mut values = vec![0.0f32; cols * rows];
         let inv = 1.0 / (2.0 * sigma * sigma);
-        let reach = (pad / cell).ceil() as isize;
+        // Beyond 3.5 sigma a bump is below 0.25% of its peak.
+        let reach = (sigma * 3.5 / cell).ceil() as isize;
         for p in points {
             let cx = ((p[0] - min[0]) / cell).round() as isize;
             let cy = ((p[1] - min[1]) / cell).round() as isize;
@@ -525,6 +540,161 @@ impl Field {
 
     fn at(&self, x: usize, y: usize) -> f32 {
         self.values[y * self.cols + x]
+    }
+
+    /// Returns which samples are at or above `level`.
+    fn mask(&self, level: f32) -> Vec<bool> {
+        self.values.iter().map(|&v| v >= level).collect()
+    }
+
+    /// Returns, for each sample, the distance in cells to the nearest sample
+    /// where `mask` equals `target`.
+    ///
+    /// This is a two-pass chamfer transform with steps of 1 and sqrt(2),
+    /// which overestimates true distances by at most about 8% and runs in
+    /// time linear in the number of samples.
+    fn distance_to(&self, mask: &[bool], target: bool) -> Vec<f32> {
+        const DIAG: f32 = std::f32::consts::SQRT_2;
+        let (cols, rows) = (self.cols, self.rows);
+        let mut d: Vec<f32> = mask
+            .iter()
+            .map(|&m| if m == target { 0.0 } else { f32::INFINITY })
+            .collect();
+        for y in 0..rows {
+            for x in 0..cols {
+                let i = y * cols + x;
+                let mut best = d[i];
+                if x > 0 {
+                    best = best.min(d[i - 1] + 1.0);
+                }
+                if y > 0 {
+                    best = best.min(d[i - cols] + 1.0);
+                    if x > 0 {
+                        best = best.min(d[i - cols - 1] + DIAG);
+                    }
+                    if x + 1 < cols {
+                        best = best.min(d[i - cols + 1] + DIAG);
+                    }
+                }
+                d[i] = best;
+            }
+        }
+        for y in (0..rows).rev() {
+            for x in (0..cols).rev() {
+                let i = y * cols + x;
+                let mut best = d[i];
+                if x + 1 < cols {
+                    best = best.min(d[i + 1] + 1.0);
+                }
+                if y + 1 < rows {
+                    best = best.min(d[i + cols] + 1.0);
+                    if x + 1 < cols {
+                        best = best.min(d[i + cols + 1] + DIAG);
+                    }
+                    if x > 0 {
+                        best = best.min(d[i + cols - 1] + DIAG);
+                    }
+                }
+                d[i] = best;
+            }
+        }
+        d
+    }
+
+    /// Returns `mask` grown outward by `radius` cells.
+    fn dilate(&self, mask: &[bool], radius: f32) -> Vec<bool> {
+        self.distance_to(mask, true)
+            .into_iter()
+            .map(|d| d <= radius)
+            .collect()
+    }
+
+    /// Closes `mask` in place with a disc of `radius` cells, and fills its
+    /// holes.
+    ///
+    /// Closing grows the shape by `radius`, then shrinks it back by the
+    /// same amount: the outline returns to where it was except across gaps
+    /// and bays narrower than twice `radius`, which stay filled. Holes are
+    /// filled while the shape is grown, so even large ones are removed.
+    fn close(&self, mask: &mut [bool], radius: f32) {
+        let mut grown = self.dilate(mask, radius);
+        self.fill_holes(&mut grown);
+        let to_outside = self.distance_to(&grown, false);
+        for (m, d) in mask.iter_mut().zip(to_outside) {
+            // Keeping the original samples guards against the chamfer
+            // transform's rounding eroding thin parts away entirely.
+            *m = *m || d > radius;
+        }
+        self.fill_holes(mask);
+    }
+
+    /// Sets every sample of `mask` that is unset and cannot reach the grid's
+    /// border through unset samples.
+    fn fill_holes(&self, mask: &mut [bool]) {
+        let (cols, rows) = (self.cols, self.rows);
+        let mut outside = vec![false; mask.len()];
+        let mut stack: Vec<usize> = (0..cols)
+            .flat_map(|x| [x, (rows - 1) * cols + x])
+            .chain((0..rows).flat_map(|y| [y * cols, y * cols + cols - 1]))
+            .filter(|&i| !mask[i])
+            .collect();
+        while let Some(i) = stack.pop() {
+            if outside[i] || mask[i] {
+                continue;
+            }
+            outside[i] = true;
+            let (x, y) = (i % cols, i / cols);
+            if x > 0 {
+                stack.push(i - 1);
+            }
+            if x + 1 < cols {
+                stack.push(i + 1);
+            }
+            if y > 0 {
+                stack.push(i - cols);
+            }
+            if y + 1 < rows {
+                stack.push(i + cols);
+            }
+        }
+        for (m, o) in mask.iter_mut().zip(outside) {
+            *m = !o;
+        }
+    }
+
+    /// Traces the outlines of `mask`.
+    ///
+    /// The mask is softened with two passes of a 3x3 box blur and traced at
+    /// half height, so the outline runs smoothly between samples instead of
+    /// following the grid's staircase.
+    fn outline(&self, mask: &[bool]) -> Vec<Vec<[f32; 2]>> {
+        let (cols, rows) = (self.cols, self.rows);
+        let mut values: Vec<f32> = mask.iter().map(|&m| f32::from(u8::from(m))).collect();
+        for _ in 0..2 {
+            let mut next = vec![0.0f32; values.len()];
+            for y in 0..rows {
+                for x in 0..cols {
+                    let mut sum = 0.0;
+                    let mut n = 0.0;
+                    for ny in y.saturating_sub(1)..=(y + 1).min(rows - 1) {
+                        for nx in x.saturating_sub(1)..=(x + 1).min(cols - 1) {
+                            sum += values[ny * cols + nx];
+                            n += 1.0;
+                        }
+                    }
+                    next[y * cols + x] = sum / n;
+                }
+            }
+            values = next;
+        }
+        Field {
+            origin: self.origin,
+            cell: self.cell,
+            cols,
+            rows,
+            values,
+        }
+        .contours(0.5)
     }
 
     /// Traces the closed outlines where the field crosses `level`, using
@@ -1357,23 +1527,40 @@ mod tests {
     #[test]
     fn lone_bump_traces_one_round_outline() {
         let sigma = 10.0;
-        let field = Field::sample(&[[0.0, 0.0]], sigma);
-        let loops = field.contours(BODY_LEVEL);
-        assert_eq!(loops.len(), 1);
-        // A unit Gaussian falls to 0.5 at sigma * sqrt(2 ln 2).
+        let (body, halo) = trace_blob(&[[0.0, 0.0]], sigma);
+        assert_eq!((body.len(), halo.len()), (1, 1));
+        // A unit Gaussian falls to 0.5 at sigma * sqrt(2 ln 2); closing a
+        // disc leaves it a disc. The grid is sigma / 3 fine.
         let expected = sigma * (2.0 * 2.0f32.ln()).sqrt();
-        for p in &loops[0] {
-            assert!((dist(*p, [0.0, 0.0]) - expected).abs() < 0.6, "{p:?}");
+        for p in &body[0] {
+            assert!((dist(*p, [0.0, 0.0]) - expected).abs() < 2.0, "{p:?}");
         }
     }
 
     #[test]
-    fn near_bumps_merge_and_far_bumps_do_not() {
+    fn closing_bridges_gaps_but_not_distant_parts() {
         let sigma = 10.0;
-        let near = Field::sample(&[[0.0, 0.0], [25.0, 0.0]], sigma);
-        assert_eq!(near.contours(BODY_LEVEL).len(), 1);
-        let far = Field::sample(&[[0.0, 0.0], [100.0, 0.0]], sigma);
-        assert_eq!(far.contours(BODY_LEVEL).len(), 2);
+        // At 45 apart the bumps' bodies are separate (the field between
+        // them is about 0.16), but the 21 unit gap is narrower than the
+        // closing's 50.
+        let field = Field::sample(&[[0.0, 0.0], [45.0, 0.0]], sigma);
+        assert_eq!(field.contours(BODY_LEVEL).len(), 2);
+        assert_eq!(trace_blob(&[[0.0, 0.0], [45.0, 0.0]], sigma).0.len(), 1);
+        assert_eq!(trace_blob(&[[0.0, 0.0], [100.0, 0.0]], sigma).0.len(), 2);
+    }
+
+    #[test]
+    fn holes_are_filled() {
+        let sigma = 10.0;
+        let ring: Vec<[f32; 2]> = (0..12)
+            .map(|i| {
+                let a = i as f32 * std::f32::consts::TAU / 12.0;
+                [60.0 * a.cos(), 60.0 * a.sin()]
+            })
+            .collect();
+        // Untreated, the ring traces an outer outline and a hole.
+        assert_eq!(Field::sample(&ring, sigma).contours(BODY_LEVEL).len(), 2);
+        assert_eq!(trace_blob(&ring, sigma).0.len(), 1);
     }
 
     #[test]

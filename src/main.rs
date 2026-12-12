@@ -142,9 +142,11 @@ fn run_check(graph: &Graph, load_time: Duration) {
         .flat_map(|r| r.body.iter().chain(&r.halo))
         .map(Vec::len)
         .sum();
+    let parts: usize = regions.regions.iter().map(|r| r.body.len()).sum();
     println!(
-        "regions:    {} traced ({} outline points) in {:.1} ms",
+        "regions:    {} traced, {} parts ({} outline points) in {:.1} ms",
         regions.regions.len(),
+        parts,
         points,
         start.elapsed().as_secs_f64() * 1000.0
     );
