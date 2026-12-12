@@ -1,11 +1,25 @@
 # chainview
 
-Offline, read-only viewer for LearnHarness knowledge graphs. It reads the
-graph ledgers directly and shows the saved layout, the reasoning chains and a
-fuzzy search over every proposition, grouped by the chat each one came from.
-It has no network code.
+> [!WARNING]
+> **This is AI slop.** Nearly all of the code, documentation and CI here was
+> written by an AI coding assistant (Claude), steered and tested by a human.
+> Read the code before relying on it.
+
+Offline, read-only viewer for LearnHarness knowledge graphs. It shows the
+saved layout, the reasoning chains around each proposition, and a fuzzy
+search over every proposition, grouped by the chat it came from.
+
+## Install
+
+Download the archive for x86_64 Linux from the
+[releases page](https://github.com/HollowNumber/chainview/releases), unpack
+it and run `chainview`. It needs the Vulkan loader and a Vulkan driver for
+the GPU, `libxkbcommon`, `fontconfig`, and Wayland or X11.
 
 ## Build
+
+`rust-toolchain.toml` pins the nightly Rust that gpui requires; rustup
+installs it on the first build.
 
 Arch:
 
@@ -14,9 +28,17 @@ sudo pacman -S --needed vulkan-icd-loader libxkbcommon wayland fontconfig
 cargo build --release
 ```
 
-A Vulkan driver for the GPU is also required (`vulkan-radeon` for AMD,
-`vulkan-intel` for Intel). The crate builds on nightly Rust, which
-`rust-toolchain.toml` selects, because gpui uses unstable library features.
+Debian and Ubuntu:
+
+```sh
+sudo apt install pkg-config libfontconfig-dev libfreetype-dev \
+  libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev \
+  libx11-xcb-dev libxcb1-dev libvulkan-dev
+cargo build --release
+```
+
+Also install the Vulkan driver for the GPU: `vulkan-radeon` or
+`vulkan-intel` on Arch, `mesa-vulkan-drivers` on Debian and Ubuntu.
 
 ## Run
 
@@ -25,66 +47,89 @@ chainview [PATH]
 chainview --check [PATH]
 ```
 
-`PATH` may be the `graph` directory, the data directory containing it, or a
-directory containing `data/graph`. Without `PATH`, `LH_DATA_DIR` and the
-desktop app's data directory (`~/.config/LearnHarness/data/graph`,
-`%APPDATA%\LearnHarness\data\graph`) are tried.
+`PATH` is the `graph` directory, the data directory containing it, or a
+directory containing `data/graph`. By default chainview looks in
+`$LH_DATA_DIR`, then in the desktop app's data directory
+(`~/.config/LearnHarness/data/graph`, `%APPDATA%\LearnHarness\data\graph`).
 
-`--check` loads the graph, prints counts, the chats and their sizes, region
-and search timings, and exits.
+`--check` prints what was loaded (propositions, chains, chats) with load,
+region and search timings, and exits.
 
-Only `nodes.jsonl`, `chains.jsonl` and `positions.json` are read from the
-graph directory, plus the titles of the chats they mention, from
-`../chats/<chat id>.json`. To view a graph from another machine, copy those
-three files into a directory and pass it as `PATH`; copy the chat files into
-a `chats` directory next to or inside it to keep the chat titles. Without
-them, chats are shown by id.
+chainview reads `nodes.jsonl`, `chains.jsonl` and `positions.json` from the
+graph directory, and chat titles from `../chats/<chat id>.json`. To view a
+graph from another machine, copy those three files into a directory and pass
+it as `PATH`; add the chat files in a `chats` directory beside or inside it
+to get chat titles, which otherwise fall back to chat ids.
 
 ## Keys
 
-| Key                  | Action                                  |
-|----------------------|-----------------------------------------|
-| type anywhere        | search                                  |
-| `ctrl-k` / `ctrl-f`  | focus search, next keystroke replaces   |
-| `up` / `down`        | move through the list                   |
-| `left` / `right`     | collapse / expand a chat in the list    |
-| `enter`              | open result or toggle chat; in the graph, frame the selection |
-| `esc`                | clear search, then leave it; in the graph, deselect |
-| `alt-left` / `alt-right` | back / forward                      |
-| `backspace`          | back (outside search)                   |
-| `ctrl-0`             | fit the whole graph                     |
-| `ctrl-=` / `ctrl--`  | zoom in / out                           |
-| `ctrl-b`             | show / hide the sidebar                 |
-| `ctrl-g`             | show / hide chat regions                |
-| `ctrl-t`             | switch between Catppuccin Frappé and Latte |
-| `?`                  | show / hide the shortcut card (outside search) |
-| arrows               | pan (outside search)                    |
-| drag, wheel          | pan, zoom                               |
-| two-finger scroll    | pan                                     |
-| click                | select; on empty canvas, deselect       |
-| double-click         | select and frame                        |
-| drag sidebar edge    | resize the sidebar; double-click resets |
+| Key                      | Action                                        |
+|--------------------------|-----------------------------------------------|
+| type anywhere            | search                                        |
+| `ctrl-k` / `ctrl-f`      | focus search; the next keystroke replaces it  |
+| `up` / `down`            | move through the list                         |
+| `left` / `right`         | collapse / expand a chat in the list          |
+| `enter`                  | open result or toggle chat; on the canvas, frame the selection |
+| `esc`                    | clear search, then leave it; on the canvas, deselect |
+| `alt-left` / `alt-right` | back / forward                                |
+| `backspace`              | back, on the canvas                           |
+| `ctrl-0`                 | fit the whole graph                           |
+| `ctrl-=` / `ctrl--`      | zoom in / out                                 |
+| `ctrl-b`                 | toggle the sidebar                            |
+| `ctrl-g`                 | toggle chat regions                           |
+| `ctrl-t`                 | switch between Catppuccin Frappé and Latte    |
+| `?`                      | toggle the shortcut card, on the canvas       |
+| arrows                   | pan, on the canvas                            |
+| drag, wheel              | pan, zoom                                     |
+| two-finger scroll        | pan                                           |
+| click                    | select; on empty canvas, deselect             |
+| double-click             | select and frame                              |
+| drag sidebar edge        | resize the sidebar; double-click resets it    |
 
 ## Chats
 
 The sidebar groups propositions under the title of each chat that asserted
-them. On the canvas, every chat with at least three propositions is drawn as
-a colored blob around the propositions it introduced, labeled with its title
-when zoomed out. As in LearnHarness, a proposition belongs to the blob of the
-first chat that asserted it, and each chat's color is derived from its id, so
-it matches the color LearnHarness gives the same chat.
+them. On the canvas, each chat with three or more propositions is a colored
+blob around the propositions it introduced, labeled with its title when
+zoomed out. As in LearnHarness, a proposition belongs to the blob of the
+first chat that asserted it, and each chat's color comes from its id, so
+colors match LearnHarness.
 
 ## Colors
 
 The theme follows the system's light or dark setting at startup: Catppuccin
-Latte for light, Frappé for dark. `ctrl-t` or the toolbar switches.
+Latte for light, Frappé for dark.
 
-The selected proposition is orange. Its derivation, down to the depth set in
-the detail card, is blue. Conclusions it directly supports are green.
-Everything else, chat blobs included, fades back while something is
-selected; deselect to bring it all back.
+The selected proposition is orange, its derivation (to the depth set in the
+detail card) blue, and the conclusions it directly supports green. While a
+proposition is selected, everything else is dimmed.
 
 ## Fonts
 
-Titles use CMU Serif Bold, bundled under the SIL Open Font License (see
-`assets/fonts/OFL.txt`). The interface uses JetBrains Mono when installed.
+Titles use CMU Serif Bold, bundled under the SIL Open Font License
+(`assets/fonts/OFL.txt`). The interface uses JetBrains Mono when installed.
+
+## Development
+
+```sh
+cargo fmt --check
+cargo clippy --all-targets -- -D warnings
+cargo test
+```
+
+CI runs these on every push to `main` and every pull request. The tests
+include the documentation examples.
+
+## Releasing
+
+1. Bump `version` in `Cargo.toml` and commit it to `main`.
+2. Tag that commit and push the tag:
+
+   ```sh
+   git tag v0.2.0
+   git push origin v0.2.0
+   ```
+
+The release workflow checks that the tag is on `main` and matches the
+`Cargo.toml` version, builds the binary, and publishes a GitHub release with
+the archive, its SHA-256 checksum and generated release notes.
