@@ -60,11 +60,13 @@ pub enum Icon {
     Copy,
     /// A winding route between two points, for the path finder.
     Route,
+    /// A push pin, for pinned propositions.
+    Pin,
 }
 
 impl Icon {
     /// Every icon, in declaration order.
-    pub const ALL: [Icon; 17] = [
+    pub const ALL: [Icon; 18] = [
         Icon::ChevronLeft,
         Icon::ChevronRight,
         Icon::ChevronDown,
@@ -82,6 +84,7 @@ impl Icon {
         Icon::Layers,
         Icon::Copy,
         Icon::Route,
+        Icon::Pin,
     ];
 
     /// Returns the asset path gpui uses to look the icon up.
@@ -112,6 +115,7 @@ impl Icon {
             Icon::Layers => "icons/layers.svg",
             Icon::Copy => "icons/copy.svg",
             Icon::Route => "icons/route.svg",
+            Icon::Pin => "icons/pin.svg",
         }
     }
 
@@ -152,6 +156,7 @@ impl Icon {
             Icon::Chat => {
                 svg!(r#"<path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/>"#)
             }
+            Icon::Pin => svg!(r#"<path d="M9 3h6l-1 6 3 3H7l3-3z"/><path d="M12 12v9"/>"#),
             Icon::Route => svg!(
                 r#"<circle cx="6" cy="19" r="3"/><path d="M9 19h8.5a3.5 3.5 0 0 0 0-7h-11a3.5 3.5 0 0 1 0-7H15"/><circle cx="18" cy="5" r="3"/>"#
             ),

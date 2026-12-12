@@ -9,26 +9,49 @@
 //! Sizes come from a fixed type scale ([`TEXT_XS`] to [`TEXT_XL`]) and a
 //! radius scale of 4, 8 and 12 pixels, so panels built from these pieces line
 //! up with each other.
+//!
+//! Sizes are given in pixels at a scale of 1 and converted with [`u`] to
+//! rems, gpui's unit relative to the window's root font size. Changing that
+//! size with `Window::set_rem_size` therefore scales the whole interface,
+//! as zooming does in a browser. Hairline borders stay one pixel wide.
 
 use gpui::prelude::*;
 use gpui::{
-    AnyView, App, BoxShadow, Div, FontWeight, Pixels, SharedString, Stateful, Window, div, point,
-    px, svg,
+    AnyView, App, BoxShadow, Div, FontWeight, Rems, SharedString, Stateful, Window, div, point, px,
+    svg,
 };
 
 use crate::assets::{Icon, TITLE_FONT_FAMILY};
 use crate::theme::{Theme, with_alpha};
 
+/// Pixels per rem at a scale of 1.
+pub const BASE_REM: f32 = 16.0;
+
+/// Converts `px`, a size in pixels at a scale of 1, to rems, so it follows
+/// the interface scale.
+///
+/// # Examples
+///
+/// ```
+/// use chainview::ui::u;
+///
+/// assert_eq!(u(16.0).0, 1.0);
+/// assert_eq!(u(12.0).0, 0.75);
+/// ```
+pub const fn u(px: f32) -> Rems {
+    Rems(px / BASE_REM)
+}
+
 /// Labels, badges and key hints.
-pub const TEXT_XS: Pixels = px(11.0);
+pub const TEXT_XS: Rems = u(11.0);
 /// Secondary text and list rows.
-pub const TEXT_SM: Pixels = px(12.5);
+pub const TEXT_SM: Rems = u(12.5);
 /// Body text.
-pub const TEXT_BASE: Pixels = px(14.0);
+pub const TEXT_BASE: Rems = u(14.0);
 /// Emphasized body text.
-pub const TEXT_LG: Pixels = px(16.0);
+pub const TEXT_LG: Rems = u(16.0);
 /// Titles.
-pub const TEXT_XL: Pixels = px(20.0);
+pub const TEXT_XL: Rems = u(20.0);
 
 /// Distance between floating cards and the window edge, and between cards.
 pub const GAP: f32 = 12.0;
@@ -72,11 +95,17 @@ impl Fonts {
 /// Returns a floating card: a rounded, bordered panel with a drop shadow.
 ///
 /// The card occludes the canvas beneath it, so clicks, scrolling and hover
-/// over the card never reach the graph.
+/// over the card never reach the graph. For a card the pointer should pass
+/// through, use [`surface`].
 pub fn card(theme: &Theme) -> Div {
+    surface(theme).occlude()
+}
+
+/// Returns a panel styled like [`card`] that does not take the pointer:
+/// the canvas beneath keeps receiving hover and clicks.
+pub fn surface(theme: &Theme) -> Div {
     div()
-        .occlude()
-        .rounded(px(12.0))
+        .rounded(u(12.0))
         .border_1()
         .border_color(theme.border)
         .bg(theme.card)
@@ -103,7 +132,7 @@ pub fn icon(icon: Icon, size: f32, color: impl Into<gpui::Hsla>) -> gpui::Svg {
     svg()
         .path(icon.path())
         .flex_none()
-        .size(px(size))
+        .size(u(size))
         .text_color(color.into())
 }
 
@@ -136,11 +165,11 @@ pub fn icon_button(
         .id(id)
         .group(group.clone())
         .flex_none()
-        .size(px(28.0))
+        .size(u(28.0))
         .flex()
         .items_center()
         .justify_center()
-        .rounded(px(8.0))
+        .rounded(u(8.0))
         .when(toggled, |d| d.bg(with_alpha(theme.accent, 0.14)))
         .when(enabled, |d| {
             d.cursor_pointer().hover(move |s| s.bg(hover_bg))
@@ -148,7 +177,7 @@ pub fn icon_button(
         .child(
             svg()
                 .path(glyph.path())
-                .size(px(16.0))
+                .size(u(16.0))
                 .text_color(color)
                 .when(enabled, |s| {
                     s.group_hover(group, move |s| s.text_color(hover_text))
@@ -161,7 +190,7 @@ pub fn divider(theme: &Theme) -> Div {
     div()
         .flex_none()
         .w(px(1.0))
-        .h(px(16.0))
+        .h(u(16.0))
         .mx_1()
         .bg(theme.border)
 }
@@ -170,11 +199,11 @@ pub fn divider(theme: &Theme) -> Div {
 pub fn kbd(keys: &'static str, theme: &Theme, fonts: &Fonts) -> Div {
     div()
         .flex_none()
-        .px(px(5.0))
-        .h(px(18.0))
+        .px(u(5.0))
+        .h(u(18.0))
         .flex()
         .items_center()
-        .rounded(px(4.0))
+        .rounded(u(4.0))
         .border_1()
         .border_color(theme.border)
         .bg(theme.field)
@@ -188,8 +217,8 @@ pub fn kbd(keys: &'static str, theme: &Theme, fonts: &Fonts) -> Div {
 pub fn badge(text: impl Into<SharedString>, theme: &Theme) -> Div {
     div()
         .flex_none()
-        .px(px(6.0))
-        .h(px(18.0))
+        .px(u(6.0))
+        .h(u(18.0))
         .flex()
         .items_center()
         .rounded_full()
@@ -203,7 +232,7 @@ pub fn badge(text: impl Into<SharedString>, theme: &Theme) -> Div {
 pub fn dot(color: impl Into<gpui::Hsla>, size: f32) -> Div {
     div()
         .flex_none()
-        .size(px(size))
+        .size(u(size))
         .rounded_full()
         .bg(color.into())
 }
@@ -218,12 +247,12 @@ pub fn label(text: &'static str, theme: &Theme) -> Div {
 }
 
 /// Returns a title set in the bold serif face.
-pub fn title(text: impl Into<SharedString>, size: Pixels, theme: &Theme, fonts: &Fonts) -> Div {
+pub fn title(text: impl Into<SharedString>, size: Rems, theme: &Theme, fonts: &Fonts) -> Div {
     div()
         .font_family(fonts.title.clone())
         .font_weight(FontWeight::BOLD)
         .text_size(size)
-        .line_height(size * 1.25)
+        .line_height(Rems(size.0 * 1.25))
         .text_color(theme.text)
         .child(text.into())
 }
@@ -242,7 +271,7 @@ impl Render for Tooltip {
         // Tooltips are drawn in a separate layer from the card that owns
         // them, so they do not inherit its font and must set their own.
         card(theme)
-            .rounded(px(8.0))
+            .rounded(u(8.0))
             .px_2()
             .py_1()
             .flex()

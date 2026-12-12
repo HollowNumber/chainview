@@ -204,3 +204,92 @@ pub fn path(graph: &Graph, from: usize, steps: &[PathStep]) -> String {
     }
     out
 }
+
+/// Returns the consequence tree of node `root` as a Markdown outline,
+/// following the chains it is a premise of for at most `max_depth` steps.
+///
+/// The mirror of [`derivation`]: the first line is the root, and each
+/// proposition's conclusions are listed one level deeper. Other premises a
+/// step needs are named after `with`. Repeats and depth cut-offs are marked
+/// as in [`derivation`].
+///
+/// # Panics
+///
+/// Panics if `root` is not a valid index into [`Graph::nodes`].
+///
+/// # Examples
+///
+/// ```
+/// # use std::fs;
+/// use chainview::data::Graph;
+/// use chainview::export::consequences;
+///
+/// # let dir = std::env::temp_dir().join(format!("chainview-export-cons-{}", std::process::id()));
+/// # fs::create_dir_all(&dir)?;
+/// # fs::write(dir.join("nodes.jsonl"), concat!(
+/// #     r#"{"id":"n_a","name":"Trap","statement":"A trap enters the kernel."}"#, "\n",
+/// #     r#"{"id":"n_b","name":"Mode bit","statement":"The CPU tracks the privilege level."}"#, "\n",
+/// #     r#"{"id":"n_c","name":"Isolation","statement":"User code cannot touch kernel memory."}"#, "\n",
+/// # ))?;
+/// # fs::write(dir.join("chains.jsonl"),
+/// #     r#"{"id":"arg_1","premises":["n_a","n_b"],"conclusion":"n_c"}"#)?;
+/// let graph = Graph::load(&dir)?;
+/// let trap = 0;
+/// assert_eq!(
+///     consequences(&graph, trap, 4),
+///     "**Trap**: A trap enters the kernel.\n\
+///      - **Isolation** (with **Mode bit**): User code cannot touch kernel memory.\n"
+/// );
+/// # fs::remove_dir_all(&dir)?;
+/// # Ok::<(), anyhow::Error>(())
+/// ```
+pub fn consequences(graph: &Graph, root: usize, max_depth: usize) -> String {
+    fn walk(
+        graph: &Graph,
+        ix: usize,
+        depth: usize,
+        max_depth: usize,
+        seen: &mut HashSet<usize>,
+        out: &mut String,
+    ) {
+        let indent = "  ".repeat(depth);
+        for &c in &graph.nodes[ix].premise_of {
+            let chain = &graph.chains[c];
+            let next = chain.conclusion;
+            let node = &graph.nodes[next];
+            let others: Vec<String> = chain
+                .premises
+                .iter()
+                .filter(|&&p| p != ix)
+                .map(|&p| format!("**{}**", graph.nodes[p].name))
+                .collect();
+            let with = if others.is_empty() {
+                String::new()
+            } else {
+                format!(" (with {})", others.join(", "))
+            };
+            if !seen.insert(next) {
+                let _ = writeln!(out, "{indent}- **{}**{with} (see above)", node.name);
+                continue;
+            }
+            let expand = depth + 1 < max_depth;
+            let more = !expand && !node.premise_of.is_empty();
+            let _ = writeln!(
+                out,
+                "{indent}- **{}**{with}: {}{}",
+                node.name,
+                node.statement,
+                if more { " ..." } else { "" }
+            );
+            if expand {
+                walk(graph, next, depth + 1, max_depth, seen, out);
+            }
+        }
+    }
+
+    let mut out = proposition(&graph.nodes[root]);
+    out.push('\n');
+    let mut seen = HashSet::from([root]);
+    walk(graph, root, 0, max_depth, &mut seen, &mut out);
+    out
+}

@@ -851,6 +851,8 @@ pub struct Scene<'a> {
     pub regions: Option<&'a Regions>,
     /// The colors to draw with.
     pub theme: &'a Theme,
+    /// Interface scale; label text is drawn this many times its base size.
+    pub text_scale: f32,
 }
 
 /// Returns the screen radius, in pixels, of a node drawn at `zoom`.
@@ -1018,6 +1020,7 @@ fn paint_inner(canvas: Bounds<Pixels>, scene: &Scene, window: &mut Window, cx: &
         hovered,
         regions,
         theme,
+        text_scale,
     } = *scene;
     // Nodes just outside the canvas still get their edges and labels drawn,
     // so nothing pops in at the edge while panning.
@@ -1158,8 +1161,8 @@ fn paint_inner(canvas: Bounds<Pixels>, scene: &Scene, window: &mut Window, cx: &
     };
     let label_dim = visible <= label_limit;
     let font = window.text_style().font();
-    let font_size = px(12.0);
-    let line_height = px(16.0);
+    let font_size = px(12.0 * text_scale);
+    let line_height = px(16.0 * text_scale);
     let mut order: Vec<usize> = Vec::new();
     order.extend(hl.selected);
     order.extend(hovered);
@@ -1187,7 +1190,9 @@ fn paint_inner(canvas: Bounds<Pixels>, scene: &Scene, window: &mut Window, cx: &
             };
             let x = screen[ix][0] + rr + 5.0;
             let y = screen[ix][1] - f32::from(line_height) / 2.0;
-            let w = (graph.nodes[ix].name.chars().count().min(LABEL_MAX_CHARS)) as f32 * 7.5;
+            let w = (graph.nodes[ix].name.chars().count().min(LABEL_MAX_CHARS)) as f32
+                * 7.5
+                * text_scale;
             [x - 3.0, y, x + w + 3.0, y + f32::from(line_height)]
         })
         .collect();
@@ -1205,6 +1210,7 @@ fn paint_inner(canvas: Bounds<Pixels>, scene: &Scene, window: &mut Window, cx: &
             &canvas,
             active,
             theme,
+            text_scale,
             &mut occupied,
             window,
             cx,
@@ -1390,7 +1396,8 @@ fn paint_regions(
 /// color, skipping titles that would overlap a rect in `occupied` and adding
 /// the drawn ones to it.
 ///
-/// Titles are wrapped to at most three lines of 220 pixels, the last line
+/// Titles are wrapped to at most three lines of 220 pixels (at a scale of
+/// 1), the last line
 /// ending in an ellipsis if the title does not fit, as LearnHarness does.
 #[allow(clippy::too_many_arguments)]
 fn paint_region_labels(
@@ -1400,14 +1407,16 @@ fn paint_region_labels(
     canvas: &Bounds<Pixels>,
     active: bool,
     theme: &Theme,
+    text_scale: f32,
     occupied: &mut Vec<[f32; 4]>,
     window: &mut Window,
     cx: &mut App,
 ) {
     const MAX_WIDTH: f32 = 220.0;
+    let max_width = MAX_WIDTH * text_scale;
     const MAX_LINES: usize = 3;
-    let font_size = px(13.0);
-    let line_height = 17.0;
+    let font_size = px(13.0 * text_scale);
+    let line_height = 17.0 * text_scale;
     let mut font = window.text_style().font();
     font.weight = gpui::FontWeight::SEMIBOLD;
     let alpha = if active { 0.4 } else { 0.85 };
@@ -1439,7 +1448,7 @@ fn paint_region_labels(
                     .width,
             )
         };
-        let lines = wrap_label(title, MAX_WIDTH, MAX_LINES, |t| measure(t, window));
+        let lines = wrap_label(title, max_width, MAX_LINES, |t| measure(t, window));
         let widest = lines.iter().map(|l| measure(l, window)).fold(0.0, f32::max);
         let height = line_height * lines.len() as f32;
         let rect = [

@@ -24,7 +24,7 @@ use crate::search::{Hit, snippet};
 use crate::theme::{Theme, region_hue, with_alpha};
 use crate::ui::{
     self, GAP, TEXT_BASE, TEXT_SM, TEXT_XL, TEXT_XS, badge, card, divider, dot, icon, icon_button,
-    kbd, label, tooltip,
+    kbd, label, tooltip, u,
 };
 
 /// Phrasings listed in the detail card before the rest are summarized.
@@ -63,6 +63,7 @@ impl Viewer {
         let bounds_cell = self.canvas_bounds.clone();
         let dragging = self.drag.is_some();
         let resizing = self.resizing;
+        let text_scale = self.ui_scale;
         let view = cx.entity().downgrade();
         let painter = canvas(
             move |bounds, _window, _cx| bounds_cell.set(Some(bounds)),
@@ -74,6 +75,7 @@ impl Viewer {
                     hovered,
                     regions: regions.as_deref(),
                     theme: &theme,
+                    text_scale,
                 };
                 graph_view::paint(bounds, &scene, window, cx);
                 if resizing {
@@ -84,8 +86,7 @@ impl Viewer {
                                 if e.pressed_button == Some(MouseButton::Left) {
                                     this.resize_sidebar(e.position.x, window, cx);
                                 } else {
-                                    this.resizing = false;
-                                    cx.notify();
+                                    this.end_resize(cx);
                                 }
                             });
                         }
@@ -93,10 +94,7 @@ impl Viewer {
                     let up_view = view.clone();
                     window.on_mouse_event(move |e: &MouseUpEvent, phase, _window, cx| {
                         if phase == DispatchPhase::Capture && e.button == MouseButton::Left {
-                            let _ = up_view.update(cx, |this, cx| {
-                                this.resizing = false;
-                                cx.notify();
-                            });
+                            let _ = up_view.update(cx, |this, cx| this.end_resize(cx));
                         }
                     });
                 }
@@ -169,8 +167,8 @@ impl Viewer {
             return card(&theme)
                 .id("sidebar-closed")
                 .absolute()
-                .top(px(GAP))
-                .left(px(GAP))
+                .top(u(GAP))
+                .left(u(GAP))
                 .p_1()
                 .flex()
                 .items_center()
@@ -198,7 +196,7 @@ impl Viewer {
             badge(format!("{}", self.graph.nodes.len()), &theme)
         };
         let header = div()
-            .h(px(40.0))
+            .h(u(40.0))
             .flex_none()
             .pl_3()
             .pr_1p5()
@@ -223,7 +221,13 @@ impl Viewer {
                 1 => "1 match".to_string(),
                 n => format!("{n} matches"),
             };
-            Some(format!("{what} \u{b7} {ms:.1} ms"))
+            let filters = crate::search::parse_query(&self.query).chats;
+            let scope = if filters.is_empty() {
+                String::new()
+            } else {
+                format!(" in chats matching {}", filters.join(" or "))
+            };
+            Some(format!("{what}{scope} \u{b7} {ms:.1} ms"))
         } else {
             let chats = self.graph.chats.len();
             (chats > 0).then(|| {
@@ -248,10 +252,10 @@ impl Viewer {
             .id("sidebar-resize")
             .occlude()
             .absolute()
-            .top(px(GAP + 12.0))
-            .bottom(px(GAP + 12.0))
-            .left(px(GAP + self.sidebar_width - 4.0))
-            .w(px(8.0))
+            .top(u(GAP + 12.0))
+            .bottom(u(GAP + 12.0))
+            .left(u(GAP + self.sidebar_width - 4.0))
+            .w(u(8.0))
             .flex()
             .justify_center()
             .cursor(gpui::CursorStyle::ResizeLeftRight)
@@ -267,6 +271,7 @@ impl Viewer {
                 cx.listener(|this, e: &MouseDownEvent, _, cx| {
                     if e.click_count == 2 {
                         this.sidebar_width = SIDEBAR_WIDTH;
+                        this.save_state();
                     } else {
                         this.resizing = true;
                     }
@@ -276,7 +281,7 @@ impl Viewer {
             )
             .child(
                 div()
-                    .w(px(2.0))
+                    .w(u(2.0))
                     .h_full()
                     .rounded_full()
                     .when(resizing, |d| d.bg(accent))
@@ -286,10 +291,10 @@ impl Viewer {
         let panel = card(&theme)
             .id("sidebar")
             .absolute()
-            .top(px(GAP))
-            .bottom(px(GAP))
-            .left(px(GAP))
-            .w(px(self.sidebar_width))
+            .top(u(GAP))
+            .bottom(u(GAP))
+            .left(u(GAP))
+            .w(u(self.sidebar_width))
             .flex()
             .flex_col()
             .overflow_hidden()
@@ -304,7 +309,7 @@ impl Viewer {
                         .flex()
                         .items_center()
                         .gap_2()
-                        .rounded(px(8.0))
+                        .rounded(u(8.0))
                         .bg(with_alpha(theme.accent, 0.14))
                         .text_size(TEXT_SM)
                         .text_color(theme.text)
@@ -351,9 +356,9 @@ impl Viewer {
         let focused = self.search_focus.is_focused(window);
         let caret = div()
             .flex_none()
-            .w(px(1.5))
-            .h(px(15.0))
-            .ml(px(1.0))
+            .w(u(1.5))
+            .h(u(15.0))
+            .ml(u(1.0))
             .when(focused, |d| d.bg(theme.accent));
         let text = if self.query.is_empty() {
             div().flex().items_center().child(caret).child(
@@ -365,7 +370,7 @@ impl Viewer {
             let query = div().child(SharedString::from(self.query.clone()));
             let query = if self.replace_query && focused {
                 // The whole query is "selected": the next key replaces it.
-                query.bg(with_alpha(theme.accent, 0.25)).rounded(px(3.0))
+                query.bg(with_alpha(theme.accent, 0.25)).rounded(u(3.0))
             } else {
                 query
             };
@@ -384,11 +389,11 @@ impl Viewer {
             div()
                 .id("clear-query")
                 .flex_none()
-                .size(px(20.0))
+                .size(u(20.0))
                 .flex()
                 .items_center()
                 .justify_center()
-                .rounded(px(4.0))
+                .rounded(u(4.0))
                 .cursor_pointer()
                 .hover(|s| s.bg(theme.hover))
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
@@ -403,13 +408,13 @@ impl Viewer {
             .id("search-input")
             .track_focus(&self.search_focus)
             .mx_3()
-            .h(px(34.0))
+            .h(u(34.0))
             .flex_none()
             .px_2p5()
             .flex()
             .items_center()
             .gap_2()
-            .rounded(px(8.0))
+            .rounded(u(8.0))
             .border_1()
             .bg(theme.field)
             .border_color(if focused { theme.accent } else { theme.border })
@@ -445,7 +450,7 @@ impl Viewer {
         let base = div()
             .id(("row", ix))
             .w_full()
-            .rounded(px(8.0))
+            .rounded(u(8.0))
             .cursor_pointer()
             .when(is_cursor, |d| d.bg(theme.active))
             .when(!is_cursor, |d| d.hover(|s| s.bg(theme.hover)))
@@ -457,21 +462,24 @@ impl Viewer {
         let row = match row {
             ListRow::Group(g) => {
                 let collapsed = self.collapsed[g];
+                let pinned = g == self.pinned_group();
                 let chat = self.graph.chats.get(g);
                 let (title, untitled) = match chat {
                     Some(chat) => (chat.display_title().to_string(), chat.title.is_none()),
+                    None if pinned => ("Pinned".to_string(), false),
                     None => ("Without a chat".to_string(), true),
                 };
                 // The chat icon takes the chat's region color, tying the
                 // heading to its region on the canvas.
-                let marker = match chat {
-                    Some(chat) => theme.region_label(region_hue(&chat.id)),
-                    None => theme.text_faint.into(),
+                let (glyph, marker) = match chat {
+                    Some(chat) => (Icon::Chat, theme.region_label(region_hue(&chat.id))),
+                    None if pinned => (Icon::Pin, theme.accent.into()),
+                    None => (Icon::Chat, theme.text_faint.into()),
                 };
                 let fonts = self.fonts.clone();
                 let frame = chat.is_some().then(|| {
                     icon_button(("frame-chat", g), Icon::Locate, true, false, &theme)
-                        .size(px(22.0))
+                        .size(u(22.0))
                         .invisible()
                         .group_hover("chat-row", |s| s.visible())
                         .tooltip(tooltip("Show on canvas", None, &theme, &fonts))
@@ -482,7 +490,7 @@ impl Viewer {
                 });
                 base.mt_1()
                     .group("chat-row")
-                    .h(px(32.0))
+                    .h(u(32.0))
                     .px_2()
                     .flex()
                     .items_center()
@@ -496,7 +504,7 @@ impl Viewer {
                         14.0,
                         theme.text_faint,
                     ))
-                    .child(icon(Icon::Chat, 13.0, marker))
+                    .child(icon(glyph, 13.0, marker))
                     .child(
                         div()
                             .flex_1()
@@ -565,16 +573,19 @@ impl Viewer {
                     .flatten()
                     .map(|t| SharedString::from(t.to_string()));
                 let is_selected = self.selected == Some(node);
+                // Pinned rows outside the pinned group carry a pin, so a
+                // pinned proposition is recognizable wherever it appears.
+                let pin_mark = self.pins.contains(&node) && group != Some(self.pinned_group());
                 base.py_1p5()
                     .pr_2()
-                    .pl(px(if group.is_some() { 14.0 } else { 6.0 }))
+                    .pl(u(if group.is_some() { 14.0 } else { 6.0 }))
                     .flex()
                     .gap_1p5()
                     .child(
                         div()
                             .flex_none()
-                            .w(px(12.0))
-                            .h(px(18.0))
+                            .w(u(12.0))
+                            .h(u(18.0))
                             .flex()
                             .items_center()
                             .justify_center()
@@ -591,7 +602,7 @@ impl Viewer {
                                     .flex()
                                     .items_center()
                                     .gap_2()
-                                    .h(px(18.0))
+                                    .h(u(18.0))
                                     .child(
                                         div()
                                             .flex_1()
@@ -604,11 +615,14 @@ impl Viewer {
                                             })
                                             .child(name),
                                     )
+                                    .when(pin_mark, |d| {
+                                        d.child(icon(Icon::Pin, 11.0, theme.accent))
+                                    })
                                     .when_some(chat_tag, |d, tag| {
                                         d.child(
                                             div()
                                                 .flex_none()
-                                                .max_w(px(110.0))
+                                                .max_w(u(110.0))
                                                 .truncate()
                                                 .text_size(TEXT_XS)
                                                 .text_color(theme.text_faint)
@@ -644,9 +658,9 @@ impl Viewer {
         };
         card(&theme)
             .absolute()
-            .top(px(GAP))
-            .right(px(GAP))
-            .h(px(TOOLBAR_HEIGHT))
+            .top(u(GAP))
+            .right(u(GAP))
+            .h(u(TOOLBAR_HEIGHT))
             .px_1()
             .flex()
             .items_center()
@@ -735,8 +749,11 @@ impl Viewer {
     /// shortcut card if nothing is selected.
     fn render_detail(&self, window: &mut Window, cx: &mut Context<Self>) -> Option<AnyElement> {
         let theme = self.theme;
+        // `top` is in pixels at a scale of 1, for `u`; `max_h` is in window
+        // pixels, since it comes from the window's height.
         let top = GAP + TOOLBAR_HEIGHT + 8.0;
-        let max_h = (f32::from(window.viewport_size().height) - top - GAP).max(120.0);
+        let max_h =
+            (f32::from(window.viewport_size().height) - (top + GAP) * self.ui_scale).max(120.0);
         let Some(sel) = self.selected else {
             return self
                 .help_open
@@ -751,13 +768,24 @@ impl Viewer {
             .pl_4()
             .pr_1p5()
             .pt_1p5()
-            .h(px(40.0))
+            .h(u(40.0))
             .flex()
             .items_center()
             .gap_2()
             .child(dot(theme.selected, 8.0))
             .child(label("Proposition", &theme))
             .child(div().flex_1())
+            .child({
+                let pinned = self.pins.contains(&sel);
+                icon_button("pin", Icon::Pin, true, pinned, &theme)
+                    .tooltip(tooltip(
+                        if pinned { "Unpin" } else { "Pin" },
+                        Some("ctrl-d"),
+                        &theme,
+                        fonts,
+                    ))
+                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.toggle_pin(cx)))
+            })
             .child(
                 icon_button(
                     "connect",
@@ -802,7 +830,7 @@ impl Viewer {
                     div()
                         .font_family(fonts.prose.clone())
                         .text_size(TEXT_BASE)
-                        .line_height(px(21.0))
+                        .line_height(u(21.0))
                         .text_color(theme.text_muted)
                         .child(SharedString::from(node.statement.clone())),
                 )
@@ -817,7 +845,7 @@ impl Viewer {
                     div()
                         .id(("chat-chip", c))
                         .max_w_full()
-                        .h(px(24.0))
+                        .h(u(24.0))
                         .px_2()
                         .flex()
                         .items_center()
@@ -947,7 +975,7 @@ impl Viewer {
             if !others.is_empty() {
                 block = block.child(
                     div()
-                        .pl(px(25.0))
+                        .pl(u(25.0))
                         .pr_1p5()
                         .text_size(TEXT_XS)
                         .text_color(theme.text_faint)
@@ -963,13 +991,13 @@ impl Viewer {
             .flex()
             .items_center()
             .gap_0p5()
-            .rounded(px(8.0))
+            .rounded(u(8.0))
             .border_1()
             .border_color(theme.border)
             .bg(theme.field)
             .child(
                 icon_button("depth-down", Icon::Minus, depth > 1, false, &theme)
-                    .size(px(22.0))
+                    .size(u(22.0))
                     .tooltip(tooltip("Trace fewer steps", None, &theme, fonts))
                     .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                         this.set_trace_depth(depth.saturating_sub(1), cx)
@@ -990,7 +1018,7 @@ impl Viewer {
                     false,
                     &theme,
                 )
-                .size(px(22.0))
+                .size(u(22.0))
                 .tooltip(tooltip("Trace more steps", None, &theme, fonts))
                 .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                     this.set_trace_depth(depth + 1, cx)
@@ -1008,7 +1036,7 @@ impl Viewer {
                     false,
                     &theme,
                 )
-                .size(px(24.0))
+                .size(u(24.0))
                 .tooltip(tooltip(
                     "Copy as Markdown",
                     Some("ctrl-shift-c"),
@@ -1029,17 +1057,37 @@ impl Viewer {
         }
         let mut tree = div().flex().flex_col();
         for (i, row) in self.tree.iter().enumerate() {
-            tree = tree.child(self.tree_row(i, row, cx));
+            tree = tree.child(self.tree_row(("tree", i), row, theme.premise, cx));
         }
         body.push(derivation.child(tree).into_any_element());
+
+        let copy = icon_button(
+            "copy-consequences",
+            Icon::Copy,
+            !self.consequences.is_empty(),
+            false,
+            &theme,
+        )
+        .size(u(24.0))
+        .tooltip(tooltip("Copy as Markdown", None, &theme, fonts))
+        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.copy_consequences(cx)));
+        let mut consequences = section("Consequences", None, Some(copy.into_any_element()), &theme);
+        if self.consequences.is_empty() {
+            consequences = consequences.child(muted("Nothing follows from it yet.", &theme));
+        }
+        let mut tree = div().flex().flex_col();
+        for (i, row) in self.consequences.iter().enumerate() {
+            tree = tree.child(self.tree_row(("consequence", i), row, theme.consequence, cx));
+        }
+        body.push(consequences.child(tree).into_any_element());
 
         Some(
             card(&theme)
                 .id("detail")
                 .absolute()
-                .top(px(top))
-                .right(px(GAP))
-                .w(px(DETAIL_WIDTH))
+                .top(u(top))
+                .right(u(GAP))
+                .w(u(DETAIL_WIDTH))
                 .max_h(px(max_h))
                 .flex()
                 .flex_col()
@@ -1064,17 +1112,24 @@ impl Viewer {
         )
     }
 
-    /// Renders one row of the derivation tree.
+    /// Renders one row of the derivation or consequence tree, with element
+    /// id `id` and a dot in `color`.
     ///
     /// Each indentation level draws a vertical guide, so rows at the same
     /// depth line up under their parent.
-    fn tree_row(&self, i: usize, row: &TreeRow, cx: &mut Context<Self>) -> AnyElement {
+    fn tree_row(
+        &self,
+        id: (&'static str, usize),
+        row: &TreeRow,
+        color: gpui::Rgba,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let theme = self.theme;
         let guides = |depth: usize| {
             (0..depth).map(move |_| {
                 div()
                     .flex_none()
-                    .w(px(TREE_INDENT))
+                    .w(u(TREE_INDENT))
                     .h_full()
                     .flex()
                     .justify_center()
@@ -1087,7 +1142,7 @@ impl Viewer {
                 index,
                 count,
             } => div()
-                .h(px(22.0))
+                .h(u(22.0))
                 .flex()
                 .items_center()
                 .children(guides(depth))
@@ -1105,11 +1160,11 @@ impl Viewer {
                 repeat,
                 more,
             } => div()
-                .id(("tree", i))
-                .h(px(26.0))
+                .id(id)
+                .h(u(26.0))
                 .flex()
                 .items_center()
-                .rounded(px(6.0))
+                .rounded(u(6.0))
                 .cursor_pointer()
                 .hover(|s| s.bg(theme.hover))
                 .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
@@ -1126,9 +1181,9 @@ impl Viewer {
                         .gap_2()
                         .child(dot(
                             if repeat {
-                                with_alpha(theme.premise, 0.45)
+                                with_alpha(color, 0.45)
                             } else {
-                                theme.premise.into()
+                                color.into()
                             },
                             7.0,
                         ))
@@ -1165,13 +1220,13 @@ impl Viewer {
             .gap_1()
             .child(
                 icon_button("copy-path", Icon::Copy, true, false, &theme)
-                    .size(px(24.0))
+                    .size(u(24.0))
                     .tooltip(tooltip("Copy as Markdown", None, &theme, fonts))
                     .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.copy_path(cx))),
             )
             .child(
                 icon_button("clear-path", Icon::X, true, false, &theme)
-                    .size(px(24.0))
+                    .size(u(24.0))
                     .tooltip(tooltip("Hide path", Some("esc"), &theme, fonts))
                     .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.clear_path(cx))),
             );
@@ -1197,7 +1252,7 @@ impl Viewer {
             list = list
                 .child(
                     div()
-                        .pl(px(25.0))
+                        .pl(u(25.0))
                         .pr_1p5()
                         .text_size(TEXT_XS)
                         .text_color(theme.text_faint)
@@ -1238,12 +1293,12 @@ impl Viewer {
         let key = number.and_then(|n| DIGITS.get(n.wrapping_sub(1)).copied());
         div()
             .id(id)
-            .h(px(28.0))
+            .h(u(28.0))
             .px_1p5()
             .flex()
             .items_center()
             .gap_2()
-            .rounded(px(6.0))
+            .rounded(u(6.0))
             .cursor_pointer()
             .hover(|s| s.bg(theme.hover))
             .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
@@ -1288,9 +1343,9 @@ impl Viewer {
         card(&theme)
             .id("help")
             .absolute()
-            .top(px(top))
-            .right(px(GAP))
-            .w(px(300.0))
+            .top(u(top))
+            .right(u(GAP))
+            .w(u(300.0))
             .max_h(px(max_h))
             .overflow_hidden()
             .flex()
@@ -1300,7 +1355,7 @@ impl Viewer {
                     .pl_4()
                     .pr_1p5()
                     .pt_1p5()
-                    .h(px(40.0))
+                    .h(u(40.0))
                     .flex()
                     .items_center()
                     .child(label("Shortcuts", &theme))
@@ -1316,6 +1371,10 @@ impl Viewer {
             )
             .child(
                 div()
+                    .id("help-body")
+                    .flex_shrink(1.0)
+                    .min_h_0()
+                    .overflow_y_scroll()
                     .px_4()
                     .pb_4()
                     .flex()
@@ -1330,12 +1389,18 @@ impl Viewer {
                             .child("Select a proposition to trace the chains around it."),
                     )
                     .child(line(&["ctrl-k"], "Search"))
+                    .child(line(
+                        &["in:chat", "\"phrase\""],
+                        "Filter by chat, exact phrase",
+                    ))
                     .child(line(&["up", "down"], "Move through the list"))
                     .child(line(&["enter"], "Open, or frame selection"))
                     .child(line(&["esc"], "Clear search, deselect"))
                     .child(line(&["alt-left", "alt-right"], "Back, forward"))
                     .child(line(&["1-9"], "Jump to a linked proposition"))
                     .child(line(&["ctrl-r"], "Find path to another"))
+                    .child(line(&["ctrl-d"], "Pin or unpin"))
+                    .child(line(&["ctrl-shift-=", "ctrl-shift--"], "Text size"))
                     .child(line(&["ctrl-c"], "Copy proposition"))
                     .child(line(&["ctrl-shift-c"], "Copy derivation"))
                     .child(line(&["ctrl-0"], "Fit whole graph"))
@@ -1343,6 +1408,87 @@ impl Viewer {
                     .child(line(&["ctrl-g"], "Toggle chat regions"))
                     .child(line(&["ctrl-t"], "Toggle theme")),
             )
+    }
+
+    // ---- Hover preview ----
+
+    /// Renders a card with the hovered node's name, chat and statement next
+    /// to it, or nothing if no node is hovered, the hovered node is already
+    /// shown in the detail card, or the canvas is being dragged.
+    ///
+    /// The card sits below and to the right of the node, flipping to the
+    /// other side near the window's right and bottom edges. It lets the
+    /// pointer through, so moving onto it does not end the hover.
+    fn render_hover_preview(&self, window: &Window) -> Option<Div> {
+        let node = self.hovered?;
+        if self.selected == Some(node) || self.drag.is_some() {
+            return None;
+        }
+        let bounds = self.canvas_bounds.get()?;
+        let theme = self.theme;
+        let n = &self.graph.nodes[node];
+        let [x, y] = self.camera.to_screen(n.pos, &bounds);
+        let vp = window.viewport_size();
+        let (vw, vh) = (f32::from(vp.width), f32::from(vp.height));
+        let s = self.ui_scale;
+        let width = 300.0;
+        let offset = 16.0 * s;
+        let chat = n
+            .chats
+            .first()
+            .map(|&c| self.graph.chats[c].display_title().to_string());
+        let card = ui::surface(&theme)
+            .absolute()
+            .w(u(width))
+            .px_3()
+            .py_2p5()
+            .flex()
+            .flex_col()
+            .gap_1()
+            .child(
+                div()
+                    .text_size(TEXT_SM)
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(theme.text)
+                    .child(SharedString::from(n.name.clone())),
+            )
+            .when_some(chat, |d, chat| {
+                d.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_1p5()
+                        .text_size(TEXT_XS)
+                        .text_color(theme.text_faint)
+                        .child(icon(
+                            Icon::Chat,
+                            11.0,
+                            theme.region_label(region_hue(&self.graph.chats[n.chats[0]].id)),
+                        ))
+                        .child(div().min_w_0().truncate().child(chat)),
+                )
+            })
+            .child(
+                div()
+                    .font_family(self.fonts.prose.clone())
+                    .text_size(TEXT_SM)
+                    .line_height(u(18.0))
+                    .text_color(theme.text_muted)
+                    .child(SharedString::from(n.statement.clone())),
+            );
+        // The card's height depends on the statement, so the vertical flip
+        // anchors its bottom edge instead of computing a top.
+        let card = if x + offset + width * s > vw - 8.0 {
+            card.right(px(vw - x + offset))
+        } else {
+            card.left(px(x + offset))
+        };
+        let card = if y > vh * 0.6 {
+            card.bottom(px(vh - y + offset))
+        } else {
+            card.top(px(y + offset))
+        };
+        Some(card)
     }
 
     // ---- Status ----
@@ -1378,7 +1524,7 @@ impl Viewer {
             .max_w_full()
             .overflow_hidden()
             .rounded_full()
-            .h(px(30.0))
+            .h(u(30.0))
             .px_3()
             .flex()
             .items_center()
@@ -1395,7 +1541,7 @@ impl Viewer {
                 d.child(legend(theme.selected, "selected"))
                     .child(legend(theme.premise, "derivation"))
                     .child(legend(theme.consequence, "supports"))
-                    .child(div().flex_none().w(px(1.0)).h(px(14.0)).bg(theme.border))
+                    .child(div().flex_none().w(px(1.0)).h(u(14.0)).bg(theme.border))
             })
             .child(div().min_w_0().truncate().child(stats))
             .when_some(self.flash.clone(), |d, flash| {
@@ -1421,7 +1567,7 @@ impl Viewer {
         // pill.
         div()
             .absolute()
-            .bottom(px(GAP))
+            .bottom(u(GAP))
             .left(px(insets.left))
             .right(px(insets.right))
             .flex()
@@ -1432,6 +1578,8 @@ impl Viewer {
 
 impl Render for Viewer {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // Every panel size is in rems, so this one call scales them all.
+        window.set_rem_size(px(ui::BASE_REM * self.ui_scale));
         let vp = window.viewport_size();
         let fit_for = ([f32::from(vp.width), f32::from(vp.height)], self.insets());
         if self.auto_fit.is_some_and(|fitted| fitted != fit_for) {
@@ -1486,6 +1634,8 @@ impl Render for Viewer {
             .child(self.render_toolbar(cx))
             .children(detail)
             .children(empty)
+            // Last, so it draws over the panels; it takes no pointer input.
+            .children(self.render_hover_preview(window))
     }
 }
 
@@ -1499,7 +1649,7 @@ fn section(
 ) -> Div {
     div().flex().flex_col().gap_2().child(
         div()
-            .h(px(24.0))
+            .h(u(24.0))
             .flex()
             .items_center()
             .gap_2()
@@ -1518,7 +1668,7 @@ fn inset_block(theme: &Theme) -> Div {
         .flex()
         .flex_col()
         .p_1()
-        .rounded(px(8.0))
+        .rounded(u(8.0))
         .border_1()
         .border_color(theme.border)
         .bg(with_alpha(theme.field, 0.6))
@@ -1537,7 +1687,7 @@ fn tag(text: &'static str, theme: &Theme) -> Div {
     div()
         .flex_none()
         .px_1()
-        .rounded(px(4.0))
+        .rounded(u(4.0))
         .border_1()
         .border_color(theme.border)
         .text_size(TEXT_XS)

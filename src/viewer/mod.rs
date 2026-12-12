@@ -28,6 +28,7 @@ mod panels;
 
 use std::cell::Cell;
 use std::collections::HashSet;
+use std::path::PathBuf;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
@@ -41,8 +42,20 @@ use crate::data::{Graph, PathStep};
 use crate::export;
 use crate::graph_view::{self, Camera, Highlight, Insets, Regions};
 use crate::search::{Hit, SearchIndex};
+use crate::state::{GraphState, State};
 use crate::theme::{Theme, ThemeKind};
 use crate::ui::{Fonts, GAP};
+
+/// The id under which the pinned group's expanded state is remembered. It
+/// does not clash with LearnHarness chat ids, which have no `@`.
+const PINNED_ID: &str = "@pinned";
+
+/// Smallest interface scale.
+const MIN_SCALE: f32 = 0.8;
+/// Largest interface scale.
+const MAX_SCALE: f32 = 2.0;
+/// How much one key press changes the interface scale.
+const SCALE_STEP: f32 = 0.1;
 
 /// Width of the sidebar when the viewer opens, and after double-clicking
 /// its resize handle.
@@ -59,8 +72,6 @@ const TOOLBAR_HEIGHT: f32 = 38.0;
 const STATUS_HEIGHT: f32 = 44.0;
 /// Duration of the camera's glide to a new target.
 const CAMERA_ANIMATION: Duration = Duration::from_millis(220);
-/// Derivation depth shown when the viewer opens.
-const DEFAULT_TRACE_DEPTH: usize = 4;
 /// Largest derivation depth the stepper allows.
 const MAX_TRACE_DEPTH: usize = 12;
 /// Rows after which the derivation tree is cut off, to keep huge
@@ -156,6 +167,8 @@ pub struct Viewer {
     forward: Vec<Option<usize>>,
     highlight: Rc<Highlight>,
     tree: Vec<TreeRow>,
+    /// The consequence tree of the selection: what it leads to, and on.
+    consequences: Vec<TreeRow>,
     trace_depth: usize,
     camera: Camera,
     /// The canvas size and insets the camera was last fitted to, while it
@@ -195,23 +208,43 @@ pub struct Viewer {
     /// Whether the next proposition picked becomes the path's target
     /// instead of the selection.
     picking_path: bool,
+    /// What is remembered between runs, as last loaded or saved.
+    state: State,
+    /// Where `state` is saved, or `None` if there is nowhere to save it.
+    state_path: Option<PathBuf>,
+    /// Whether a failed save has been reported, so it is reported once.
+    state_warned: bool,
+    /// Pinned nodes, in the order they were pinned.
+    pins: Vec<usize>,
+    /// Interface scale, between [`MIN_SCALE`] and [`MAX_SCALE`].
+    ui_scale: f32,
 }
 
 impl Viewer {
     /// Creates the view for `graph`, drawn with `fonts`.
     ///
-    /// The theme follows the window's light or dark appearance. The search
+    /// Settings and the graph's last selection and expanded chats are
+    /// restored from the state file (see [`State`]). Without a saved theme,
+    /// the theme follows the window's light or dark appearance. The search
     /// field starts focused, so typing immediately searches.
     pub fn new(graph: Graph, fonts: Fonts, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let state_path = State::default_path();
+        let state = state_path.as_deref().map(State::load).unwrap_or_default();
+        let saved = state.graph(&graph.dir);
+        let theme = state
+            .theme
+            .unwrap_or_else(|| ThemeKind::for_appearance(window.appearance()))
+            .theme();
+        let trace_depth = state.trace_depth.clamp(1, MAX_TRACE_DEPTH);
         let graph = Rc::new(graph);
         let mut index = SearchIndex::new(&graph);
         let hits = Rc::new(index.query(&graph, ""));
         let search_focus = cx.focus_handle();
         window.focus(&search_focus, cx);
-        let group_count = graph.chats.len() + 1;
+        let group_count = graph.chats.len() + 2;
         let regions = Rc::new(Regions::new(&graph));
         let mut viewer = Self {
-            highlight: Rc::new(Highlight::compute(&graph, None, DEFAULT_TRACE_DEPTH)),
+            highlight: Rc::new(Highlight::compute(&graph, None, trace_depth)),
             index,
             query: String::new(),
             replace_query: false,
@@ -229,7 +262,8 @@ impl Viewer {
             back: Vec::new(),
             forward: Vec::new(),
             tree: Vec::new(),
-            trace_depth: DEFAULT_TRACE_DEPTH,
+            consequences: Vec::new(),
+            trace_depth,
             camera: Camera {
                 center: [0.0, 0.0],
                 zoom: 1.0,
@@ -241,39 +275,136 @@ impl Viewer {
             hovered: None,
             search_focus,
             root_focus: cx.focus_handle(),
-            theme: ThemeKind::for_appearance(window.appearance()).theme(),
+            theme,
             fonts,
-            sidebar_open: true,
-            sidebar_width: SIDEBAR_WIDTH,
+            sidebar_open: state.sidebar_open,
+            sidebar_width: state
+                .sidebar_width
+                .clamp(SIDEBAR_MIN_WIDTH, SIDEBAR_MAX_WIDTH),
             resizing: false,
             help_open: true,
             regions,
-            show_regions: true,
+            show_regions: state.show_regions,
             flash: None,
             flash_id: 0,
             path: None,
             picking_path: false,
+            state,
+            state_path,
+            state_warned: false,
+            pins: Vec::new(),
+            ui_scale: 1.0,
         };
+        viewer.ui_scale = viewer.state.ui_scale.clamp(MIN_SCALE, MAX_SCALE);
+        if let Some(expanded) = &saved.expanded {
+            for g in 0..viewer.group_count() {
+                viewer.collapsed[g] = !expanded.iter().any(|id| id == viewer.group_id(g));
+            }
+        }
+        // Pins are the shortlist; they always start in view.
+        let pinned = viewer.pinned_group();
+        viewer.collapsed[pinned] = false;
+        viewer.pins = saved
+            .pins
+            .iter()
+            .filter_map(|id| viewer.graph.nodes.iter().position(|n| &n.id == id))
+            .collect();
         viewer.rebuild_rows();
+        // Restore the selection without framing it: the first render fits
+        // the whole graph, and a glide started now would be computed for a
+        // window size not yet known.
+        let restored = saved
+            .selected
+            .and_then(|id| viewer.graph.nodes.iter().position(|n| n.id == id));
+        if let Some(node) = restored {
+            viewer.selected = Some(node);
+            viewer.refresh_selection();
+            viewer.reveal_in_list(node, None);
+        }
         viewer
     }
 
-    /// Returns the margins of the canvas hidden behind the floating panels.
+    /// Returns the id under which group `g` is remembered: its chat's id,
+    /// [`GraphState::ORPHANS`], or [`PINNED_ID`].
+    fn group_id(&self, g: usize) -> &str {
+        if g == self.pinned_group() {
+            return PINNED_ID;
+        }
+        self.graph
+            .chats
+            .get(g)
+            .map_or(GraphState::ORPHANS, |c| c.id.as_str())
+    }
+
+    /// Records the current settings, selection and expanded groups, and
+    /// writes them to the state file.
+    ///
+    /// A failed write is reported on stderr the first time only; the viewer
+    /// works the same without saved state.
+    fn save_state(&mut self) {
+        self.state.sidebar_open = self.sidebar_open;
+        self.state.sidebar_width = self.sidebar_width;
+        self.state.show_regions = self.show_regions;
+        self.state.trace_depth = self.trace_depth;
+        self.state.ui_scale = self.ui_scale;
+        let selected = self.selected.map(|n| self.graph.nodes[n].id.clone());
+        let expanded: Vec<String> = (0..self.group_count())
+            .filter(|&g| !self.collapsed[g])
+            .map(|g| self.group_id(g).to_string())
+            .collect();
+        let pins = self
+            .pins
+            .iter()
+            .map(|&n| self.graph.nodes[n].id.clone())
+            .collect();
+        let saved = self.state.graph_mut(&self.graph.dir);
+        saved.selected = selected;
+        saved.expanded = Some(expanded);
+        saved.pins = pins;
+        let Some(path) = &self.state_path else {
+            return;
+        };
+        if let Err(e) = self.state.save(path)
+            && !self.state_warned
+        {
+            eprintln!("chainview: could not save state to {}: {e}", path.display());
+            self.state_warned = true;
+        }
+    }
+
+    /// Returns the margins of the canvas hidden behind the floating panels,
+    /// in window pixels.
     fn insets(&self) -> Insets {
+        // Panel sizes are in pixels at a scale of 1 (see `ui::u`).
+        let s = self.ui_scale;
         Insets {
             left: if self.sidebar_open {
-                self.sidebar_width + GAP * 2.0
+                (self.sidebar_width + GAP * 2.0) * s
             } else {
-                GAP
+                GAP * s
             },
-            top: GAP,
+            top: GAP * s,
             right: if self.selected.is_some() {
-                DETAIL_WIDTH + GAP * 2.0
+                (DETAIL_WIDTH + GAP * 2.0) * s
             } else {
-                GAP
+                GAP * s
             },
-            bottom: STATUS_HEIGHT,
+            bottom: STATUS_HEIGHT * s,
         }
+    }
+
+    /// Changes the interface scale by `delta`, or resets it to 1 if `delta`
+    /// is `None`.
+    fn change_scale(&mut self, delta: Option<f32>, cx: &mut Context<Self>) {
+        let next = match delta {
+            // Rounded to whole steps so repeated presses land on round
+            // percentages instead of accumulating float error.
+            Some(d) => ((self.ui_scale + d) * 10.0).round() / 10.0,
+            None => 1.0,
+        };
+        self.ui_scale = next.clamp(MIN_SCALE, MAX_SCALE);
+        self.save_state();
+        self.flash(format!("Text size {:.0}%", self.ui_scale * 100.0), cx);
     }
 
     // ---- Sidebar and search ----
@@ -283,15 +414,23 @@ impl Viewer {
         !self.query.trim().is_empty()
     }
 
-    /// Returns the number of groups, counting the group of nodes with no
-    /// chat even when it is empty.
+    /// Returns the number of groups: one per chat, then the nodes with no
+    /// chat, then the pinned nodes, counting the last two even when empty.
     fn group_count(&self) -> usize {
+        self.graph.chats.len() + 2
+    }
+
+    /// Returns the index of the group of pinned nodes.
+    fn pinned_group(&self) -> usize {
         self.graph.chats.len() + 1
     }
 
     /// Returns the nodes listed under group `g`: chat `g` for `g` below the
-    /// number of chats, and the nodes with no chat for the last group.
+    /// number of chats, then the nodes with no chat, then the pins.
     fn group_nodes(&self, g: usize) -> &[usize] {
+        if g == self.pinned_group() {
+            return &self.pins;
+        }
         match self.graph.chats.get(g) {
             Some(chat) => &chat.nodes,
             None => &self.graph.orphans,
@@ -321,7 +460,11 @@ impl Viewer {
                 group: None,
             }));
         } else {
-            for g in 0..self.group_count() {
+            // Pins come first: they are the propositions the user expects
+            // to need.
+            let pinned = self.pinned_group();
+            let order = std::iter::once(pinned).chain(0..pinned);
+            for g in order {
                 let nodes = self.group_nodes(g);
                 if nodes.is_empty() {
                     continue;
@@ -398,6 +541,7 @@ impl Viewer {
         }
         self.collapsed[g] = collapsed;
         self.rebuild_rows();
+        self.save_state();
         if let Some(ix) = self.rows.iter().position(|r| *r == ListRow::Group(g)) {
             self.cursor = ix;
             self.list.scroll_to_reveal_item(ix);
@@ -472,15 +616,26 @@ impl Viewer {
         if !self.sidebar_open && self.search_focus.is_focused(window) {
             window.focus(&self.root_focus, cx);
         }
+        self.save_state();
+        cx.notify();
+    }
+
+    /// Ends a drag of the sidebar's resize handle and remembers the width.
+    fn end_resize(&mut self, cx: &mut Context<Self>) {
+        self.resizing = false;
+        self.save_state();
         cx.notify();
     }
 
     /// Sets the sidebar width for the resize handle at window x-coordinate
     /// `x`, keeping at least 200 pixels of canvas visible.
     fn resize_sidebar(&mut self, x: Pixels, window: &Window, cx: &mut Context<Self>) {
-        let max = (f32::from(window.viewport_size().width) - 200.0 - GAP * 2.0)
+        // The width is kept in pixels at a scale of 1, like other panel
+        // sizes, so convert from window pixels first.
+        let s = self.ui_scale;
+        let max = ((f32::from(window.viewport_size().width) - 200.0) / s - GAP * 2.0)
             .clamp(SIDEBAR_MIN_WIDTH, SIDEBAR_MAX_WIDTH);
-        let width = (f32::from(x) - GAP).clamp(SIDEBAR_MIN_WIDTH, max);
+        let width = (f32::from(x) / s - GAP).clamp(SIDEBAR_MIN_WIDTH, max);
         if width != self.sidebar_width {
             self.sidebar_width = width;
             cx.notify();
@@ -527,13 +682,47 @@ impl Viewer {
         }
     }
 
+    /// Pins the selection if it is not pinned, and unpins it if it is.
+    fn toggle_pin(&mut self, cx: &mut Context<Self>) {
+        let Some(sel) = self.selected else {
+            return;
+        };
+        let message = if let Some(i) = self.pins.iter().position(|&p| p == sel) {
+            self.pins.remove(i);
+            "Unpinned"
+        } else {
+            self.pins.push(sel);
+            "Pinned"
+        };
+        if !self.searching() {
+            self.rebuild_rows();
+        }
+        self.save_state();
+        self.flash(message, cx);
+    }
+
+    /// Copies the selected proposition's consequence tree, to the current
+    /// depth, to the clipboard as a Markdown outline.
+    fn copy_consequences(&mut self, cx: &mut Context<Self>) {
+        if let Some(sel) = self.selected {
+            let text = export::consequences(&self.graph, sel, self.trace_depth);
+            cx.write_to_clipboard(ClipboardItem::new_string(text));
+            self.flash("Copied consequences", cx);
+        }
+    }
+
     fn toggle_regions(&mut self, cx: &mut Context<Self>) {
         self.show_regions = !self.show_regions;
+        self.save_state();
         cx.notify();
     }
 
     fn toggle_theme(&mut self, cx: &mut Context<Self>) {
         self.theme = self.theme.kind.toggled().theme();
+        // Remembered only once chosen, so until then the theme keeps
+        // following the system appearance.
+        self.state.theme = Some(self.theme.kind);
+        self.save_state();
         cx.notify();
     }
 
@@ -559,6 +748,7 @@ impl Viewer {
         self.selected = node;
         self.path = None;
         self.picking_path = false;
+        self.save_state();
         self.refresh_selection();
         self.detail_scroll.set_offset(point(px(0.0), px(0.0)));
         if let Some(node) = node {
@@ -575,15 +765,19 @@ impl Viewer {
         self.select(None, true, false, cx);
     }
 
-    /// Recomputes the highlight and derivation tree for the selection.
+    /// Recomputes the highlight and the derivation and consequence trees
+    /// for the selection.
     fn refresh_selection(&mut self) {
         self.highlight = Rc::new(match (&self.path, self.selected) {
             (Some((_, steps)), Some(sel)) => Highlight::path(&self.graph, sel, steps),
             _ => Highlight::compute(&self.graph, self.selected, self.trace_depth),
         });
-        self.tree = match self.selected {
-            Some(node) => derivation_rows(&self.graph, node, self.trace_depth),
-            None => Vec::new(),
+        (self.tree, self.consequences) = match self.selected {
+            Some(node) => (
+                derivation_rows(&self.graph, node, self.trace_depth),
+                consequence_rows(&self.graph, node, self.trace_depth),
+            ),
+            None => (Vec::new(), Vec::new()),
         };
     }
 
@@ -714,6 +908,7 @@ impl Viewer {
     fn set_trace_depth(&mut self, depth: usize, cx: &mut Context<Self>) {
         self.trace_depth = depth.clamp(1, MAX_TRACE_DEPTH);
         self.refresh_selection();
+        self.save_state();
         cx.notify();
     }
 
@@ -836,6 +1031,18 @@ impl Viewer {
             // Alt-digits work from the search field too, where plain digits
             // are typed into the query.
             self.jump(n, cx);
+            true
+        } else if ctrl && m.shift && matches!(key, "=" | "+") {
+            self.change_scale(Some(SCALE_STEP), cx);
+            true
+        } else if ctrl && m.shift && matches!(key, "-" | "_") {
+            self.change_scale(Some(-SCALE_STEP), cx);
+            true
+        } else if ctrl && m.shift && matches!(key, "0" | ")") {
+            self.change_scale(None, cx);
+            true
+        } else if ctrl && key == "d" {
+            self.toggle_pin(cx);
             true
         } else if ctrl && key == "g" {
             self.toggle_regions(cx);
@@ -1198,6 +1405,48 @@ fn derivation_rows(graph: &Graph, root: usize, max_depth: usize) -> Vec<TreeRow>
                 if expand {
                     walk(graph, p, depth + 1, max_depth, seen, rows);
                 }
+            }
+        }
+    }
+
+    let mut seen = HashSet::from([root]);
+    let mut rows = Vec::new();
+    walk(graph, root, 0, max_depth, &mut seen, &mut rows);
+    rows
+}
+
+/// Builds the consequence tree of `root`: the conclusions of the chains it
+/// is a premise of, then theirs, for at most `max_depth` chain steps.
+///
+/// The mirror of [`derivation_rows`]: each node is expanded at most once,
+/// later occurrences are listed with `repeat` set, and the tree is cut off
+/// after [`MAX_TREE_ROWS`] rows. Every chain leads to a single conclusion,
+/// so there are no argument headings.
+fn consequence_rows(graph: &Graph, root: usize, max_depth: usize) -> Vec<TreeRow> {
+    fn walk(
+        graph: &Graph,
+        ix: usize,
+        depth: usize,
+        max_depth: usize,
+        seen: &mut HashSet<usize>,
+        rows: &mut Vec<TreeRow>,
+    ) {
+        for &c in &graph.nodes[ix].premise_of {
+            if rows.len() >= MAX_TREE_ROWS {
+                return;
+            }
+            let next = graph.chains[c].conclusion;
+            let repeat = !seen.insert(next);
+            let has_more = !graph.nodes[next].premise_of.is_empty();
+            let expand = !repeat && depth + 1 < max_depth;
+            rows.push(TreeRow::Node {
+                node: next,
+                depth,
+                repeat,
+                more: !repeat && !expand && has_more,
+            });
+            if expand {
+                walk(graph, next, depth + 1, max_depth, seen, rows);
             }
         }
     }

@@ -11,10 +11,12 @@ search over every proposition, grouped by the chat it came from.
 
 Built for looking things up fast, for example during an open-book exam:
 
-- Search matches names, statements and alternative phrasings, and shows
-  the matching part of each statement.
+- Search matches names, statements and alternative phrasings, shows the
+  matching part of each statement, and can be narrowed to a chat or an
+  exact phrase.
 - The number keys walk from a proposition to its premises and conclusions.
 - `ctrl-r` finds the chain of reasoning between two propositions.
+- `ctrl-d` pins a proposition to the top of the sidebar, kept between runs.
 - `ctrl-c` copies a proposition, `ctrl-shift-c` its derivation, as
   Markdown ready to paste into an answer.
 
@@ -61,6 +63,12 @@ directory containing `data/graph`. By default chainview looks in
 `$LH_DATA_DIR`, then in the desktop app's data directory
 (`~/.config/LearnHarness/data/graph`, `%APPDATA%\LearnHarness\data\graph`).
 
+The theme (once switched), text size, sidebar, region and depth settings, and each
+graph's pins, last selection and expanded chats are remembered between runs in
+`$XDG_STATE_HOME/chainview/state.json` (by default
+`~/.local/state/chainview/state.json`; `%LOCALAPPDATA%\chainview` on
+Windows).
+
 `--check` prints what was loaded (propositions, chains, chats) with load,
 region and search timings, and exits.
 
@@ -69,6 +77,22 @@ graph directory, and chat titles from `../chats/<chat id>.json`. To view a
 graph from another machine, copy those three files into a directory and pass
 it as `PATH`; add the chat files in a `chats` directory beside or inside it
 to get chat titles, which otherwise fall back to chat ids.
+
+## Search
+
+Search is fuzzy: the typed characters must appear in order, not
+necessarily together, and case is ignored unless the query has a capital
+letter. Words can be combined, and these forms narrow a search:
+
+| Form              | Matches                                          |
+|-------------------|--------------------------------------------------|
+| `in:sched`        | only propositions from chats whose title contains "sched"; `in:"two words"` for spaces; several `in:` terms widen |
+| `"round robin"`   | the exact phrase                                 |
+| `'word`           | the exact word                                   |
+| `^word` / `word$` | names or statements starting / ending with it   |
+| `!word`           | excludes matches containing it                   |
+
+`in:` on its own lists every proposition in the matching chats.
 
 ## Keys
 
@@ -84,11 +108,13 @@ to get chat titles, which otherwise fall back to chat ids.
 | `1`-`9`                  | jump to the numbered premise or conclusion, on the canvas |
 | `alt-1`-`alt-9`          | the same, from anywhere                       |
 | `ctrl-r`                 | find the path to another proposition; pick it from the list or canvas |
+| `ctrl-d`                 | pin or unpin the selected proposition         |
 | `ctrl-c`                 | copy the selected proposition as Markdown     |
 | `ctrl-shift-c`           | copy its derivation as a Markdown outline     |
 | `backspace`              | back, on the canvas                           |
 | `ctrl-0`                 | fit the whole graph                           |
 | `ctrl-=` / `ctrl--`      | zoom in / out                                 |
+| `ctrl-shift-=` / `ctrl-shift--` | larger / smaller interface text; `ctrl-shift-0` resets |
 | `ctrl-b`                 | toggle the sidebar                            |
 | `ctrl-g`                 | toggle chat regions                           |
 | `ctrl-t`                 | switch between Catppuccin Frappé and Latte    |
@@ -96,6 +122,7 @@ to get chat titles, which otherwise fall back to chat ids.
 | arrows                   | pan, on the canvas                            |
 | drag, wheel              | pan, zoom                                     |
 | two-finger scroll        | pan                                           |
+| hover                    | preview a proposition's statement             |
 | click                    | select; on empty canvas, deselect             |
 | double-click             | select and frame                              |
 | drag sidebar edge        | resize the sidebar; double-click resets it    |
@@ -114,8 +141,12 @@ colors match LearnHarness.
 The theme follows the system's light or dark setting at startup: Catppuccin
 Latte for light, Frappé for dark.
 
-The selected proposition is orange, its derivation (to the depth set in the
-detail card) blue, and the conclusions it directly supports green. A path
+The detail card shows the selected proposition's derivation (what it
+follows from) and its consequence tree (what it leads to), both to the depth
+set with the stepper, and either can be copied as Markdown.
+
+The selected proposition is orange, its derivation blue, and the
+conclusions it directly supports green. A path
 between two propositions is drawn in the theme's accent color. While a
 proposition is selected, everything else is dimmed.
 
