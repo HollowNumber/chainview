@@ -1,4 +1,11 @@
 //! Fuzzy search over node names, statements and phrasings.
+//!
+//! A [`SearchIndex`] holds every node's text pre-converted to the UTF-32 form
+//! the [`nucleo_matcher`] crate scores against, so each keystroke only pays
+//! for matching, not for conversion. Each node has two haystacks: its name
+//! alone, and its name, statement and phrasings joined together. A match in
+//! the name is weighted above one that only occurs in the longer text, which
+//! keeps short, exact labels at the top of the results.
 
 use std::ops::Range;
 
@@ -9,12 +16,17 @@ use crate::data::Graph;
 
 /// A search result.
 pub struct Hit {
+    /// Index into [`Graph::nodes`] of the matching node.
     pub node: usize,
-    /// Byte ranges of the node name that matched the query.
+    /// Byte ranges of the node's name that matched the query, sorted and
+    /// non-overlapping. Empty if only the statement or a phrasing matched.
     pub name_ranges: Vec<Range<usize>>,
 }
 
 /// Prepared haystacks for every node in a graph.
+///
+/// The index stores node indices, not text references, so it must be
+/// queried with the same [`Graph`] it was built from.
 pub struct SearchIndex {
     names: Vec<Utf32String>,
     full: Vec<Utf32String>,
@@ -27,6 +39,10 @@ pub struct SearchIndex {
 pub const MAX_HITS: usize = 300;
 
 impl SearchIndex {
+    /// Builds the index for every node in `graph`.
+    ///
+    /// This copies all node text once, converted to UTF-32, and sorts the
+    /// nodes by name for the empty query.
     pub fn new(graph: &Graph) -> Self {
         let names = graph
             .nodes
@@ -59,11 +75,51 @@ impl SearchIndex {
         }
     }
 
-    /// Returns hits for `query`, best first.
+    /// Returns the nodes of `graph` that match `query`, best first.
     ///
-    /// Name matches are weighted above matches that only occur in the
-    /// statement or phrasings. An empty query returns every node in
-    /// alphabetical order.
+    /// Matching is fuzzy and smart-case: the query's characters must appear
+    /// in order but not necessarily adjacent, and the match ignores case
+    /// unless the query contains an uppercase letter. A match in a node's
+    /// name scores 1.5 times a match in its statement or phrasings. Ties are
+    /// broken in favor of shorter names. At most [`MAX_HITS`] hits are
+    /// returned.
+    ///
+    /// A blank `query` instead returns every node, sorted case-insensitively
+    /// by name, with no limit.
+    ///
+    /// This scans every node, so it costs `O(n)` matcher calls per query.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # use std::fs;
+    /// use chainview::data::Graph;
+    /// use chainview::search::SearchIndex;
+    ///
+    /// # let dir = std::env::temp_dir().join(format!("chainview-search-doc-{}", std::process::id()));
+    /// # fs::create_dir_all(&dir)?;
+    /// # fs::write(dir.join("nodes.jsonl"), concat!(
+    /// #     r#"{"id":"n_1","name":"Page table","statement":"Maps virtual pages to frames"}"#, "\n",
+    /// #     r#"{"id":"n_2","name":"Interrupt","statement":"Hands control to the kernel"}"#, "\n",
+    /// # ))?;
+    /// let graph = Graph::load(&dir)?;
+    /// let mut index = SearchIndex::new(&graph);
+    ///
+    /// let hits = index.query(&graph, "pgtbl");
+    /// assert_eq!(hits.len(), 1);
+    /// assert_eq!(graph.nodes[hits[0].node].name, "Page table");
+    ///
+    /// // A statement-only match is found, but highlights nothing in the name.
+    /// let hits = index.query(&graph, "kernel");
+    /// assert_eq!(graph.nodes[hits[0].node].name, "Interrupt");
+    /// assert!(hits[0].name_ranges.is_empty());
+    ///
+    /// // A blank query lists everything alphabetically.
+    /// let names: Vec<_> = index.query(&graph, " ").iter().map(|h| &graph.nodes[h.node].name).collect();
+    /// assert_eq!(names, ["Interrupt", "Page table"]);
+    /// # fs::remove_dir_all(&dir)?;
+    /// # Ok::<(), anyhow::Error>(())
+    /// ```
     pub fn query(&mut self, graph: &Graph, query: &str) -> Vec<Hit> {
         if query.trim().is_empty() {
             return self
@@ -119,7 +175,10 @@ impl SearchIndex {
     }
 }
 
-/// Converts matched char indices into merged byte ranges of `text`.
+/// Converts the char indices nucleo reports for a match into byte ranges of
+/// `text`, merging adjacent characters into one range.
+///
+/// Sorts `indices` in place. Indices past the end of `text` are ignored.
 fn char_indices_to_ranges(text: &str, indices: &mut [u32]) -> Vec<Range<usize>> {
     indices.sort_unstable();
     let offsets: Vec<(usize, usize)> = text
