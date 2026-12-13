@@ -19,6 +19,19 @@ use serde::{Deserialize, Serialize};
 
 use crate::theme::ThemeKind;
 
+/// Which main workspace view is shown.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ViewMode {
+    /// Spatial graph canvas.
+    #[default]
+    Canvas,
+    /// Structured reasoning-chains explorer.
+    Chains,
+    /// Side-by-side comparison of pinned propositions.
+    Compare,
+}
+
 /// Everything remembered between runs.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -29,8 +42,16 @@ pub struct State {
     pub sidebar_open: bool,
     /// Width of the sidebar, in pixels at a scale of 1.
     pub sidebar_width: f32,
+    /// Width of the detail card, in pixels at a scale of 1.
+    pub detail_width: f32,
     /// Whether chat regions are drawn on the canvas.
     pub show_regions: bool,
+    /// Whether unrelated nodes and edges are hidden while a selection or search is active.
+    pub focus_mode: bool,
+    /// Whether clipboard copies emit plain text instead of Markdown.
+    pub plain_copy: bool,
+    /// Active workspace view.
+    pub view_mode: ViewMode,
     /// How many chain steps the derivation tree follows.
     pub trace_depth: usize,
     /// Interface scale, 1 for the default size.
@@ -45,7 +66,11 @@ impl Default for State {
             theme: None,
             sidebar_open: true,
             sidebar_width: 320.0,
+            detail_width: 380.0,
             show_regions: true,
+            focus_mode: false,
+            plain_copy: false,
+            view_mode: ViewMode::Canvas,
             trace_depth: 4,
             ui_scale: 1.0,
             graphs: BTreeMap::new(),
@@ -161,11 +186,8 @@ impl State {
     }
 }
 
-/// Returns the key under which the graph in `dir` is stored.
 fn key(dir: &Path) -> String {
-    // Canonicalizing makes `./graph` and its absolute path the same graph.
-    // It fails for a directory that no longer exists, where the path as
-    // given is the best name left.
+    // Canonicalize so relative and absolute paths share the same entry.
     dir.canonicalize()
         .unwrap_or_else(|_| dir.to_path_buf())
         .to_string_lossy()

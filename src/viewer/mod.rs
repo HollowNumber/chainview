@@ -6,16 +6,9 @@
 //! proposition and the chains around it; and a status pill with the legend.
 //!
 //! All state lives in [`Viewer`]. This module holds that state and the input
-//! handling; the [`panels`] module renders it.
+//! handling; the `panels` module renders it.
 //!
 //! # Selection and history
-//!
-//! # Chats
-//!
-//! Every proposition was asserted by one or more chats. The sidebar groups
-//! propositions under their chats' titles, and the canvas draws each chat as
-//! a colored region around the propositions it introduced (see
-//! [`graph_view::Regions`]). A chat's color is the same in both places.
 //!
 //! Selecting a proposition highlights its derivation and its direct
 //! consequences on the canvas, dims everything else, and shows it in the
@@ -23,11 +16,20 @@
 //! canvas, or the card's close button) turns every element back on. Each
 //! selection change, deselection included, is recorded in a back/forward
 //! history like a browser's.
+//!
+//! # Chats
+//!
+//! Every proposition was asserted by one or more chats. The sidebar groups
+//! propositions under their chats' titles, and the canvas draws each chat as
+//! a colored region around the propositions it introduced (see
+//! [`graph_view::Regions`]). A chat's color is the same in both places.
 
+mod chains;
+mod compare;
 mod panels;
 
 use std::cell::Cell;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
@@ -38,105 +40,128 @@ use gpui::{
     ScrollEvent, ScrollHandle, SharedString, Window, point, px,
 };
 
-use crate::data::{Graph, PathStep};
-use crate::export;
-use crate::graph_view::{self, Camera, Highlight, Insets, Regions};
+use crate::data::{self, Graph, GraphFingerprint, PathStep};
+use crate::export::{self, Format};
+use crate::graph_view::{self, Camera, Highlight, Insets, Regions, Role};
 use crate::search::{Hit, SearchIndex};
-use crate::state::{GraphState, State};
+use crate::state::{GraphState, State, ViewMode};
 use crate::theme::{Theme, ThemeKind};
 use crate::ui::{Fonts, GAP};
 
-/// The id under which the pinned group's expanded state is remembered. It
-/// does not clash with LearnHarness chat ids, which have no `@`.
+// Does not clash with LearnHarness chat ids, which have no `@`.
 const PINNED_ID: &str = "@pinned";
 
-/// Smallest interface scale.
 const MIN_SCALE: f32 = 0.8;
-/// Largest interface scale.
 const MAX_SCALE: f32 = 2.0;
-/// How much one key press changes the interface scale.
 const SCALE_STEP: f32 = 0.1;
 
-/// Width of the sidebar when the viewer opens, and after double-clicking
-/// its resize handle.
 const SIDEBAR_WIDTH: f32 = 320.0;
-/// Narrowest the sidebar can be dragged.
 const SIDEBAR_MIN_WIDTH: f32 = 240.0;
-/// Widest the sidebar can be dragged, before the window-size limit.
 const SIDEBAR_MAX_WIDTH: f32 = 720.0;
-/// Width of the detail card.
 const DETAIL_WIDTH: f32 = 380.0;
-/// Height of the toolbar card, which the detail card sits below.
+const DETAIL_MIN_WIDTH: f32 = 300.0;
+const DETAIL_MAX_WIDTH: f32 = 720.0;
 const TOOLBAR_HEIGHT: f32 = 38.0;
-/// Height reserved along the bottom edge for the status pill.
 const STATUS_HEIGHT: f32 = 44.0;
-/// Duration of the camera's glide to a new target.
 const CAMERA_ANIMATION: Duration = Duration::from_millis(220);
-/// Largest derivation depth the stepper allows.
+const LIVE_POLL_INTERVAL: Duration = Duration::from_millis(1500);
 const MAX_TRACE_DEPTH: usize = 12;
-/// Rows after which the derivation tree is cut off, to keep huge
-/// derivations from stalling the detail card.
+// Cap tree rows so deep derivations do not stall the detail card.
 const MAX_TREE_ROWS: usize = 400;
-/// Distance in pixels the pointer must travel before a press becomes a drag
-/// rather than a click.
 const DRAG_THRESHOLD: f32 = 3.0;
 
-/// A camera glide in progress.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ResizeTarget {
+    Sidebar,
+    Detail,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum DetailTab {
+    #[default]
+    Direct,
+    Derivation,
+    Consequences,
+}
+
+impl DetailTab {
+    fn next(self) -> Self {
+        match self {
+            Self::Direct => Self::Derivation,
+            Self::Derivation => Self::Consequences,
+            Self::Consequences => Self::Direct,
+        }
+    }
+
+    fn prev(self) -> Self {
+        match self {
+            Self::Direct => Self::Consequences,
+            Self::Derivation => Self::Direct,
+            Self::Consequences => Self::Derivation,
+        }
+    }
+}
+
+struct ActivePath {
+    target: usize,
+    steps: Vec<PathStep>,
+    // `Some(true)` = `from -> to`, `Some(false)` = `to -> from`, `None` = undirected.
+    causal_forward: Option<bool>,
+    has_causal: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum ContextMenuTarget {
+    Node(usize),
+    Chat(usize),
+    Canvas,
+}
+
+pub(super) struct ContextMenu {
+    pub(super) position: Point<Pixels>,
+    pub(super) target: ContextMenuTarget,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum ChainRow {
+    Chat { chat: Option<usize>, count: usize },
+    Chain { chain: usize, expanded: bool },
+}
+
 struct CameraAnimation {
     from: Camera,
     to: Camera,
     start: Instant,
 }
 
-/// A mouse press on the canvas that may turn into a pan.
 struct Drag {
-    /// Where the press started.
+    button: MouseButton,
     origin: Point<Pixels>,
-    /// Where the pointer was at the last move event.
     last: Point<Pixels>,
-    /// Whether the pointer has left the [`DRAG_THRESHOLD`] radius. Until it
-    /// has, releasing the button counts as a click.
+    // Releases stay clicks until the pointer leaves the drag threshold radius.
     moved: bool,
 }
 
-/// A row in the derivation tree of the selected node.
 enum TreeRow {
-    /// A premise, indented by `depth`.
     Node {
-        /// Index of the premise.
         node: usize,
-        /// Nesting level, 0 for direct premises of the selection.
         depth: usize,
-        /// The node already appears earlier in the tree and is not expanded
-        /// again here.
         repeat: bool,
-        /// The node has premises of its own that the depth limit cut off.
         more: bool,
     },
-    /// Header for one of several independent arguments for the same node.
     Argument {
-        /// Nesting level of the argument's premises.
         depth: usize,
-        /// 1-based position among the node's arguments.
         index: usize,
-        /// Number of arguments the node has.
         count: usize,
     },
 }
 
-/// A row in the sidebar list.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ListRow {
-    /// The heading of a group, by group index (see [`Viewer::group_nodes`]).
     Group(usize),
-    /// A proposition.
     Node {
-        /// Index of the node.
         node: usize,
-        /// Index into [`Viewer::hits`] when the list shows search results,
-        /// used to highlight the matched characters.
         hit: Option<usize>,
-        /// Index of the group the row is listed under, when grouped.
         group: Option<usize>,
     },
 }
@@ -145,42 +170,47 @@ enum ListRow {
 pub struct Viewer {
     graph: Rc<Graph>,
     index: SearchIndex,
+    fingerprint: GraphFingerprint,
+    reloading: bool,
     query: String,
-    /// When set, the next typed character replaces the whole query.
+    // Byte index in `query` where typing/pasting inserts; always on a char boundary.
+    query_cursor: usize,
+    // When set, the next typed character replaces the whole query.
     replace_query: bool,
-    hits: Rc<Vec<Hit>>,
-    /// How long the last query took, shown next to the result count.
+    hits: Vec<Hit>,
+    hit_by_node: HashMap<usize, usize>,
+    query_chats: Vec<String>,
+    query_pinned_only: bool,
+    scoped_chats: Vec<usize>,
+    scoped_pinned: bool,
     last_query: Duration,
-    /// The sidebar's rows: search results while searching, otherwise the
-    /// group headings with the propositions of every expanded group.
-    rows: Rc<Vec<ListRow>>,
-    /// Index into `rows` of the keyboard cursor.
+    rows: Vec<ListRow>,
     cursor: usize,
     list: ListState,
-    /// Whether each group is collapsed, indexed by group.
     collapsed: Vec<bool>,
+    chain_rows: Vec<ChainRow>,
+    chains_total: usize,
+    chain_cursor: usize,
+    chain_list: ListState,
+    chain_chats_collapsed: Vec<bool>,
+    expanded_chains: HashSet<usize>,
+    chains_only_selected: bool,
+    chains_detailed: bool,
+    view_mode: ViewMode,
     detail_scroll: ScrollHandle,
+    detail_width: f32,
+    detail_tab: DetailTab,
     selected: Option<usize>,
-    /// Earlier selections, most recent last. `None` records a deselection.
     back: Vec<Option<usize>>,
-    /// Selections undone by going back, most recent last.
     forward: Vec<Option<usize>>,
     highlight: Rc<Highlight>,
     tree: Vec<TreeRow>,
-    /// The consequence tree of the selection: what it leads to, and on.
     consequences: Vec<TreeRow>,
     trace_depth: usize,
     camera: Camera,
-    /// The canvas size and insets the camera was last fitted to, while it
-    /// still shows that automatic fit. The window manager may resize the
-    /// window after it opens, and the sidebar changes the insets, so the fit
-    /// is redone whenever either changes, until the user first moves the
-    /// camera and this becomes `None`. Starts out with an impossible size so
-    /// the first render fits.
+    // Tracks the last auto-fitted (viewport, insets) until the user moves the camera.
     auto_fit: Option<([f32; 2], Insets)>,
     animation: Option<CameraAnimation>,
-    /// The canvas's bounds as of the last paint, shared with the paint
-    /// callback that records them.
     canvas_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
     drag: Option<Drag>,
     hovered: Option<usize>,
@@ -189,34 +219,23 @@ pub struct Viewer {
     theme: Theme,
     fonts: Fonts,
     sidebar_open: bool,
-    /// Current width of the sidebar.
     sidebar_width: f32,
-    /// Whether the sidebar's resize handle is being dragged.
-    resizing: bool,
-    /// Whether the shortcut card is shown while nothing is selected.
+    resizing: Option<ResizeTarget>,
+    context_menu: Option<ContextMenu>,
     help_open: bool,
     regions: Rc<Regions>,
-    /// Whether chat regions are drawn on the canvas.
     show_regions: bool,
-    /// A short confirmation shown in the status pill, such as after a copy.
+    focus_mode: bool,
+    plain_copy: bool,
     flash: Option<SharedString>,
-    /// Incremented for every flash, so a timer only clears its own.
+    // Monotonic token so a timer only clears the flash that scheduled it.
     flash_id: u64,
-    /// The path from the selection to a chosen target, while one is shown:
-    /// the target and the steps leading to it.
-    path: Option<(usize, Vec<PathStep>)>,
-    /// Whether the next proposition picked becomes the path's target
-    /// instead of the selection.
+    path: Option<ActivePath>,
     picking_path: bool,
-    /// What is remembered between runs, as last loaded or saved.
     state: State,
-    /// Where `state` is saved, or `None` if there is nowhere to save it.
     state_path: Option<PathBuf>,
-    /// Whether a failed save has been reported, so it is reported once.
     state_warned: bool,
-    /// Pinned nodes, in the order they were pinned.
     pins: Vec<usize>,
-    /// Interface scale, between [`MIN_SCALE`] and [`MAX_SCALE`].
     ui_scale: f32,
 }
 
@@ -236,28 +255,49 @@ impl Viewer {
             .unwrap_or_else(|| ThemeKind::for_appearance(window.appearance()))
             .theme();
         let trace_depth = state.trace_depth.clamp(1, MAX_TRACE_DEPTH);
+        let ui_scale = state.ui_scale.clamp(MIN_SCALE, MAX_SCALE);
+        let fingerprint = data::fingerprint(&graph.dir);
         let graph = Rc::new(graph);
-        let mut index = SearchIndex::new(&graph);
-        let hits = Rc::new(index.query(&graph, ""));
+        let index = SearchIndex::new(&graph);
         let search_focus = cx.focus_handle();
         window.focus(&search_focus, cx);
         let group_count = graph.chats.len() + 2;
+        let chain_chat_count = graph.chats.len() + 1;
         let regions = Rc::new(Regions::new(&graph));
         let mut viewer = Self {
             highlight: Rc::new(Highlight::compute(&graph, None, trace_depth)),
             index,
+            fingerprint,
+            reloading: false,
             query: String::new(),
+            query_cursor: 0,
             replace_query: false,
-            hits,
+            hits: Vec::new(),
+            hit_by_node: HashMap::new(),
+            query_chats: Vec::new(),
+            query_pinned_only: false,
+            scoped_chats: Vec::new(),
+            scoped_pinned: false,
             last_query: Duration::ZERO,
-            rows: Rc::new(Vec::new()),
+            rows: Vec::new(),
             cursor: 0,
             list: ListState::new(0, ListAlignment::Top, px(400.0)),
-            // With a single group there is nothing to choose between, so it
-            // starts open; with several, the headings give an overview.
+            // Start expanded only when there is a single chat.
             collapsed: vec![graph.chats.len() > 1; group_count],
+            chain_rows: Vec::new(),
+            chains_total: 0,
+            chain_cursor: 0,
+            chain_list: ListState::new(0, ListAlignment::Top, px(400.0)),
+            // Start with only one chat expanded when there are several so Chains view is scannable.
+            chain_chats_collapsed: vec![graph.chats.len() > 1; chain_chat_count],
+            expanded_chains: HashSet::new(),
+            chains_only_selected: false,
+            chains_detailed: false,
+            view_mode: state.view_mode,
             graph,
             detail_scroll: ScrollHandle::new(),
+            detail_width: state.detail_width.clamp(DETAIL_MIN_WIDTH, DETAIL_MAX_WIDTH),
+            detail_tab: DetailTab::Direct,
             selected: None,
             back: Vec::new(),
             forward: Vec::new(),
@@ -281,10 +321,13 @@ impl Viewer {
             sidebar_width: state
                 .sidebar_width
                 .clamp(SIDEBAR_MIN_WIDTH, SIDEBAR_MAX_WIDTH),
-            resizing: false,
-            help_open: true,
+            resizing: None,
+            context_menu: None,
+            help_open: false,
             regions,
             show_regions: state.show_regions,
+            focus_mode: state.focus_mode,
+            plain_copy: state.plain_copy,
             flash: None,
             flash_id: 0,
             path: None,
@@ -293,15 +336,13 @@ impl Viewer {
             state_path,
             state_warned: false,
             pins: Vec::new(),
-            ui_scale: 1.0,
+            ui_scale,
         };
-        viewer.ui_scale = viewer.state.ui_scale.clamp(MIN_SCALE, MAX_SCALE);
         if let Some(expanded) = &saved.expanded {
             for g in 0..viewer.group_count() {
                 viewer.collapsed[g] = !expanded.iter().any(|id| id == viewer.group_id(g));
             }
         }
-        // Pins are the shortlist; they always start in view.
         let pinned = viewer.pinned_group();
         viewer.collapsed[pinned] = false;
         viewer.pins = saved
@@ -310,9 +351,7 @@ impl Viewer {
             .filter_map(|id| viewer.graph.nodes.iter().position(|n| &n.id == id))
             .collect();
         viewer.rebuild_rows();
-        // Restore the selection without framing it: the first render fits
-        // the whole graph, and a glide started now would be computed for a
-        // window size not yet known.
+        // Restore without framing: the first render fits the whole graph using the real viewport.
         let restored = saved
             .selected
             .and_then(|id| viewer.graph.nodes.iter().position(|n| n.id == id));
@@ -320,12 +359,218 @@ impl Viewer {
             viewer.selected = Some(node);
             viewer.refresh_selection();
             viewer.reveal_in_list(node, None);
+            let open_chat = viewer.graph.nodes[node]
+                .chats
+                .first()
+                .copied()
+                .unwrap_or(viewer.graph.chats.len());
+            viewer.chain_chats_collapsed[open_chat] = false;
+        } else if !viewer.chain_chats_collapsed.is_empty() {
+            viewer.chain_chats_collapsed[0] = false;
         }
+        viewer.rebuild_chain_rows();
+        viewer.start_live_watch(cx);
         viewer
     }
 
-    /// Returns the id under which group `g` is remembered: its chat's id,
-    /// [`GraphState::ORPHANS`], or [`PINNED_ID`].
+    fn start_live_watch(&self, cx: &mut Context<Self>) {
+        let dir = self.graph.dir.clone();
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor().timer(LIVE_POLL_INTERVAL).await;
+                let probe_dir = dir.clone();
+                let fp = cx
+                    .background_executor()
+                    .spawn(async move { data::fingerprint(&probe_dir) })
+                    .await;
+                let alive = this.update(cx, |this, cx| {
+                    if !this.reloading && fp != this.fingerprint {
+                        this.reload_graph(false, cx);
+                    }
+                });
+                if alive.is_err() {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
+    pub(super) fn reload_graph(&mut self, manual: bool, cx: &mut Context<Self>) {
+        if self.reloading {
+            return;
+        }
+        self.reloading = true;
+        let dir = self.graph.dir.clone();
+        cx.spawn(async move |this, cx| {
+            let loaded = cx
+                .background_executor()
+                .spawn(async move {
+                    let fp = data::fingerprint(&dir);
+                    let graph = Graph::load(&dir)?;
+                    let index = SearchIndex::new(&graph);
+                    let regions = Regions::new(&graph);
+                    anyhow::Ok((graph, index, regions, fp))
+                })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                this.reloading = false;
+                match loaded {
+                    Ok((graph, index, regions, fp)) => {
+                        this.apply_reload(graph, index, regions, fp, manual, cx);
+                    }
+                    Err(e) if manual => {
+                        this.flash(format!("Reload failed: {e}"), cx);
+                    }
+                    Err(_) => {}
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn apply_reload(
+        &mut self,
+        new_graph: Graph,
+        new_index: SearchIndex,
+        new_regions: Regions,
+        fp: GraphFingerprint,
+        manual: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let old = self.graph.clone();
+        let dn = new_graph.nodes.len() as isize - old.nodes.len() as isize;
+        let dc = new_graph.chains.len() as isize - old.chains.len() as isize;
+
+        let new_node_by_id: HashMap<&str, usize> = new_graph
+            .nodes
+            .iter()
+            .enumerate()
+            .map(|(ix, n)| (n.id.as_str(), ix))
+            .collect();
+        let remap_node =
+            |ix: usize| -> Option<usize> { new_node_by_id.get(old.nodes[ix].id.as_str()).copied() };
+
+        let selected = self.selected.and_then(remap_node);
+        let pins: Vec<usize> = self.pins.iter().copied().filter_map(remap_node).collect();
+        let back: Vec<Option<usize>> = self
+            .back
+            .iter()
+            .filter_map(|opt| match opt {
+                Some(ix) => remap_node(*ix).map(Some),
+                None => Some(None),
+            })
+            .collect();
+        let forward: Vec<Option<usize>> = self
+            .forward
+            .iter()
+            .filter_map(|opt| match opt {
+                Some(ix) => remap_node(*ix).map(Some),
+                None => Some(None),
+            })
+            .collect();
+        let path_target = self
+            .path
+            .as_ref()
+            .and_then(|p| remap_node(p.target).map(|t| (t, p.causal_forward.is_some())));
+        let scoped_chat_ids: HashSet<String> = self
+            .scoped_chats
+            .iter()
+            .map(|&c| old.chats[c].id.clone())
+            .collect();
+
+        let expanded_ids: HashSet<String> = (0..self.group_count())
+            .filter(|&g| !self.collapsed[g])
+            .map(|g| self.group_id(g).to_string())
+            .collect();
+        let collapsed_chain_chat_ids: HashSet<String> = (0..old.chats.len())
+            .filter(|&c| self.chain_chats_collapsed[c])
+            .map(|c| old.chats[c].id.clone())
+            .collect();
+        let expanded_chain_ids: HashSet<String> = self
+            .expanded_chains
+            .iter()
+            .map(|&ci| old.chains[ci].id.clone())
+            .collect();
+
+        let new_group_count = new_graph.chats.len() + 2;
+        let mut collapsed = vec![new_graph.chats.len() > 1; new_group_count];
+        for (c, chat) in new_graph.chats.iter().enumerate() {
+            collapsed[c] = !expanded_ids.contains(&chat.id);
+        }
+        collapsed[new_graph.chats.len()] = !expanded_ids.contains(GraphState::ORPHANS);
+        collapsed[new_graph.chats.len() + 1] = false;
+
+        let mut chain_chats_collapsed = vec![false; new_graph.chats.len() + 1];
+        for (c, chat) in new_graph.chats.iter().enumerate() {
+            chain_chats_collapsed[c] = collapsed_chain_chat_ids.contains(&chat.id);
+        }
+        let expanded_chains: HashSet<usize> = new_graph
+            .chains
+            .iter()
+            .enumerate()
+            .filter(|(_, ch)| expanded_chain_ids.contains(&ch.id))
+            .map(|(ci, _)| ci)
+            .collect();
+
+        let scoped_chats: Vec<usize> = new_graph
+            .chats
+            .iter()
+            .enumerate()
+            .filter(|(_, ch)| scoped_chat_ids.contains(&ch.id))
+            .map(|(c, _)| c)
+            .collect();
+
+        self.graph = Rc::new(new_graph);
+        self.index = new_index;
+        self.regions = Rc::new(new_regions);
+        self.fingerprint = fp;
+        self.selected = selected;
+        self.pins = pins;
+        self.scoped_chats = scoped_chats;
+        self.back = back;
+        self.forward = forward;
+        self.collapsed = collapsed;
+        self.chain_chats_collapsed = chain_chats_collapsed;
+        self.expanded_chains = expanded_chains;
+        self.hovered = None;
+        self.context_menu = None;
+        self.path = path_target.and_then(|(target, want_causal)| {
+            let sel = self.selected?;
+            self.compute_path(sel, target, want_causal)
+        });
+
+        self.run_search();
+        self.refresh_selection();
+        self.rebuild_rows();
+        self.rebuild_chain_rows();
+
+        let message = if dn != 0 || dc != 0 {
+            let fmt_delta = |d: isize, unit: &str| {
+                if d > 0 {
+                    format!("+{d} {unit}")
+                } else {
+                    format!("{d} {unit}")
+                }
+            };
+            match (dn != 0, dc != 0) {
+                (true, true) => format!(
+                    "Live update: {}, {}",
+                    fmt_delta(dn, "props"),
+                    fmt_delta(dc, "chains")
+                ),
+                (true, false) => format!("Live update: {}", fmt_delta(dn, "propositions")),
+                (false, true) => format!("Live update: {}", fmt_delta(dc, "chains")),
+                (false, false) => unreachable!(),
+            }
+        } else if manual {
+            "Reloaded graph".to_string()
+        } else {
+            "Graph updated".to_string()
+        };
+        self.flash(message, cx);
+    }
+
     fn group_id(&self, g: usize) -> &str {
         if g == self.pinned_group() {
             return PINNED_ID;
@@ -336,15 +581,14 @@ impl Viewer {
             .map_or(GraphState::ORPHANS, |c| c.id.as_str())
     }
 
-    /// Records the current settings, selection and expanded groups, and
-    /// writes them to the state file.
-    ///
-    /// A failed write is reported on stderr the first time only; the viewer
-    /// works the same without saved state.
     fn save_state(&mut self) {
         self.state.sidebar_open = self.sidebar_open;
         self.state.sidebar_width = self.sidebar_width;
+        self.state.detail_width = self.detail_width;
         self.state.show_regions = self.show_regions;
+        self.state.focus_mode = self.focus_mode;
+        self.state.plain_copy = self.plain_copy;
+        self.state.view_mode = self.view_mode;
         self.state.trace_depth = self.trace_depth;
         self.state.ui_scale = self.ui_scale;
         let selected = self.selected.map(|n| self.graph.nodes[n].id.clone());
@@ -372,10 +616,8 @@ impl Viewer {
         }
     }
 
-    /// Returns the margins of the canvas hidden behind the floating panels,
-    /// in window pixels.
     fn insets(&self) -> Insets {
-        // Panel sizes are in pixels at a scale of 1 (see `ui::u`).
+        // Panel sizes are in pixels at scale 1 (see `ui::u`).
         let s = self.ui_scale;
         Insets {
             left: if self.sidebar_open {
@@ -385,7 +627,7 @@ impl Viewer {
             },
             top: GAP * s,
             right: if self.selected.is_some() {
-                (DETAIL_WIDTH + GAP * 2.0) * s
+                (self.detail_width + GAP * 2.0) * s
             } else {
                 GAP * s
             },
@@ -393,12 +635,9 @@ impl Viewer {
         }
     }
 
-    /// Changes the interface scale by `delta`, or resets it to 1 if `delta`
-    /// is `None`.
     fn change_scale(&mut self, delta: Option<f32>, cx: &mut Context<Self>) {
         let next = match delta {
-            // Rounded to whole steps so repeated presses land on round
-            // percentages instead of accumulating float error.
+            // Round to 0.1 steps to prevent float drift on repeated presses.
             Some(d) => ((self.ui_scale + d) * 10.0).round() / 10.0,
             None => 1.0,
         };
@@ -407,26 +646,19 @@ impl Viewer {
         self.flash(format!("Text size {:.0}%", self.ui_scale * 100.0), cx);
     }
 
-    // ---- Sidebar and search ----
-
-    /// Returns whether the sidebar shows search results rather than groups.
     fn searching(&self) -> bool {
-        !self.query.trim().is_empty()
+        !self.query.trim().is_empty() || !self.scoped_chats.is_empty() || self.scoped_pinned
     }
 
-    /// Returns the number of groups: one per chat, then the nodes with no
-    /// chat, then the pinned nodes, counting the last two even when empty.
+    // Chats, then orphans, then pinned (counting the last two even when empty).
     fn group_count(&self) -> usize {
         self.graph.chats.len() + 2
     }
 
-    /// Returns the index of the group of pinned nodes.
     fn pinned_group(&self) -> usize {
         self.graph.chats.len() + 1
     }
 
-    /// Returns the nodes listed under group `g`: chat `g` for `g` below the
-    /// number of chats, then the nodes with no chat, then the pins.
     fn group_nodes(&self, g: usize) -> &[usize] {
         if g == self.pinned_group() {
             return &self.pins;
@@ -437,8 +669,6 @@ impl Viewer {
         }
     }
 
-    /// Returns the group a node is listed under first: its first chat, or
-    /// the no-chat group.
     fn primary_group(&self, node: usize) -> usize {
         self.graph.nodes[node]
             .chats
@@ -447,12 +677,9 @@ impl Viewer {
             .unwrap_or(self.graph.chats.len())
     }
 
-    /// Recomputes the sidebar rows from the query, hits and collapsed groups.
-    ///
-    /// Resets the list's measurements, and clamps the cursor to the new
-    /// rows. The caller decides where to scroll.
     fn rebuild_rows(&mut self) {
-        let mut rows = Vec::new();
+        let mut rows = std::mem::take(&mut self.rows);
+        rows.clear();
         if self.searching() {
             rows.extend(self.hits.iter().enumerate().map(|(i, h)| ListRow::Node {
                 node: h.node,
@@ -460,11 +687,8 @@ impl Viewer {
                 group: None,
             }));
         } else {
-            // Pins come first: they are the propositions the user expects
-            // to need.
             let pinned = self.pinned_group();
-            let order = std::iter::once(pinned).chain(0..pinned);
-            for g in order {
+            for g in std::iter::once(pinned).chain(0..pinned) {
                 let nodes = self.group_nodes(g);
                 if nodes.is_empty() {
                     continue;
@@ -481,7 +705,7 @@ impl Viewer {
         }
         self.cursor = self.cursor.min(rows.len().saturating_sub(1));
         self.list.reset(rows.len());
-        self.rows = Rc::new(rows);
+        self.rows = rows;
     }
 
     fn scroll_list_to_top(&mut self) {
@@ -491,23 +715,83 @@ impl Viewer {
         });
     }
 
-    fn set_query(&mut self, query: String, cx: &mut Context<Self>) {
+    fn run_search(&mut self) {
+        self.hit_by_node.clear();
+        if self.searching() {
+            let start = Instant::now();
+            self.hits = self.index.query_filtered(
+                &self.graph,
+                &self.query,
+                &self.pins,
+                &self.scoped_chats,
+                self.scoped_pinned,
+            );
+            self.last_query = start.elapsed();
+            for (i, h) in self.hits.iter().enumerate() {
+                self.hit_by_node.insert(h.node, i);
+            }
+            let parsed = crate::search::parse_query(&self.query);
+            self.query_chats = parsed.chats;
+            self.query_pinned_only = parsed.pinned_only;
+        } else {
+            self.hits.clear();
+            self.query_chats.clear();
+            self.query_pinned_only = false;
+            self.last_query = Duration::ZERO;
+        }
+    }
+
+    fn set_query(&mut self, query: String, cursor: Option<usize>, cx: &mut Context<Self>) {
         self.query = query;
+        self.query_cursor = cursor
+            .map(|c| clamp_char_boundary(&self.query, c))
+            .unwrap_or(self.query.len());
         self.replace_query = false;
-        let start = Instant::now();
-        let graph = self.graph.clone();
-        self.hits = Rc::new(self.index.query(&graph, &self.query));
-        self.last_query = start.elapsed();
+        self.refresh_search(cx);
+    }
+
+    fn refresh_search(&mut self, cx: &mut Context<Self>) {
+        self.run_search();
         self.cursor = 0;
+        self.refresh_selection();
         self.rebuild_rows();
+        self.rebuild_chain_rows();
         self.scroll_list_to_top();
         if !self.searching()
             && let Some(node) = self.selected
         {
-            // Back in the grouped list, pick up where the selection is.
             self.reveal_in_list(node, None);
         }
         cx.notify();
+    }
+
+    fn filter_chat(&mut self, chat: usize, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(i) = self.scoped_chats.iter().position(|&c| c == chat) {
+            self.scoped_chats.remove(i);
+        } else {
+            self.scoped_chats.push(chat);
+        }
+        self.sidebar_open = true;
+        window.focus(&self.search_focus, cx);
+        self.refresh_search(cx);
+    }
+
+    fn remove_chat_filter(&mut self, chat: usize, cx: &mut Context<Self>) {
+        if let Some(i) = self.scoped_chats.iter().position(|&c| c == chat) {
+            self.scoped_chats.remove(i);
+            self.refresh_search(cx);
+        }
+    }
+
+    fn toggle_pinned_filter(&mut self, cx: &mut Context<Self>) {
+        self.scoped_pinned = !self.scoped_pinned;
+        self.refresh_search(cx);
+    }
+
+    fn clear_filters(&mut self, cx: &mut Context<Self>) {
+        self.scoped_chats.clear();
+        self.scoped_pinned = false;
+        self.refresh_search(cx);
     }
 
     fn move_cursor(&mut self, delta: isize, cx: &mut Context<Self>) {
@@ -582,14 +866,17 @@ impl Viewer {
         }
     }
 
-    /// Opens the sidebar on chat group `g` with the selection revealed in
-    /// it, clearing any search.
     fn show_chat(&mut self, g: usize, cx: &mut Context<Self>) {
         self.sidebar_open = true;
         if self.searching() {
             self.query.clear();
-            self.hits = Rc::new(Vec::new());
+            self.query_cursor = 0;
+            self.scoped_chats.clear();
+            self.scoped_pinned = false;
+            self.run_search();
+            self.refresh_selection();
             self.rebuild_rows();
+            self.rebuild_chain_rows();
         }
         match self.selected {
             Some(node) => self.reveal_in_list(node, Some(g)),
@@ -601,6 +888,7 @@ impl Viewer {
     fn focus_search(&mut self, replace: bool, window: &mut Window, cx: &mut Context<Self>) {
         self.sidebar_open = true;
         window.focus(&self.search_focus, cx);
+        self.query_cursor = self.query.len();
         self.replace_query = replace && !self.query.is_empty();
         cx.notify();
     }
@@ -609,6 +897,110 @@ impl Viewer {
         window.focus(&self.root_focus, cx);
         self.replace_query = false;
         cx.notify();
+    }
+
+    fn set_all_groups_collapsed(&mut self, collapsed: bool, cx: &mut Context<Self>) {
+        if self.searching() {
+            return;
+        }
+        let pinned = self.pinned_group();
+        self.collapsed[..pinned].fill(collapsed);
+        self.rebuild_rows();
+        self.save_state();
+        cx.notify();
+    }
+
+    pub(super) fn open_context_menu(
+        &mut self,
+        position: Point<Pixels>,
+        target: ContextMenuTarget,
+        cx: &mut Context<Self>,
+    ) {
+        self.context_menu = Some(ContextMenu { position, target });
+        cx.notify();
+    }
+
+    fn close_context_menu(&mut self, cx: &mut Context<Self>) {
+        if self.context_menu.take().is_some() {
+            cx.notify();
+        }
+    }
+
+    fn show_chains_around(&mut self, node: usize, cx: &mut Context<Self>) {
+        self.chains_only_selected = true;
+        self.view_mode = ViewMode::Chains;
+        self.save_state();
+        self.select(Some(node), true, false, cx);
+        self.rebuild_chain_rows();
+        cx.notify();
+    }
+
+    fn copy_statement(&mut self, node: usize, cx: &mut Context<Self>) {
+        let text = self.graph.nodes[node].statement.clone();
+        self.write_copied(text, "statement", cx);
+    }
+
+    fn copy_node_derivation(&mut self, node: usize, cx: &mut Context<Self>) {
+        if !self.graph.nodes[node].concluded_by.is_empty() {
+            let text =
+                export::derivation_fmt(&self.graph, node, self.trace_depth, self.copy_format());
+            self.write_copied(text, "derivation", cx);
+        }
+    }
+
+    fn copy_node_consequences(&mut self, node: usize, cx: &mut Context<Self>) {
+        if !self.graph.nodes[node].premise_of.is_empty() {
+            let text =
+                export::consequences_fmt(&self.graph, node, self.trace_depth, self.copy_format());
+            self.write_copied(text, "consequences", cx);
+        }
+    }
+
+    fn toggle_pin_node(&mut self, node: usize, cx: &mut Context<Self>) {
+        if self.pins.contains(&node) {
+            self.unpin_node(node, cx);
+        } else {
+            self.pins.push(node);
+            if self.query_pinned_only || self.scoped_pinned {
+                self.refresh_search(cx);
+            } else if !self.searching() {
+                self.rebuild_rows();
+            }
+            self.save_state();
+            self.flash("Pinned", cx);
+        }
+    }
+
+    fn start_path_from(&mut self, node: usize, window: &mut Window, cx: &mut Context<Self>) {
+        self.select(Some(node), true, false, cx);
+        self.start_path_pick(window, cx);
+    }
+
+    fn handle_escape(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.context_menu.take().is_some() {
+            cx.notify();
+        } else if self.help_open {
+            self.help_open = false;
+            cx.notify();
+        } else if self.picking_path {
+            self.cancel_path_pick(cx);
+        } else if !self.query.is_empty() {
+            self.set_query(String::new(), Some(0), cx);
+        } else if !self.scoped_chats.is_empty() || self.scoped_pinned {
+            self.clear_filters(cx);
+        } else if self.path.is_some() {
+            self.clear_path(cx);
+            if self.search_focus.is_focused(window) {
+                self.focus_canvas(window, cx);
+            }
+        } else if self.selected.is_some() {
+            self.clear_selection(cx);
+            if self.search_focus.is_focused(window) {
+                self.focus_canvas(window, cx);
+            }
+        } else if self.search_focus.is_focused(window) {
+            self.focus_canvas(window, cx);
+        }
     }
 
     fn toggle_sidebar(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -620,29 +1012,122 @@ impl Viewer {
         cx.notify();
     }
 
-    /// Ends a drag of the sidebar's resize handle and remembers the width.
     fn end_resize(&mut self, cx: &mut Context<Self>) {
-        self.resizing = false;
+        self.resizing = None;
         self.save_state();
         cx.notify();
     }
 
-    /// Sets the sidebar width for the resize handle at window x-coordinate
-    /// `x`, keeping at least 200 pixels of canvas visible.
-    fn resize_sidebar(&mut self, x: Pixels, window: &Window, cx: &mut Context<Self>) {
-        // The width is kept in pixels at a scale of 1, like other panel
-        // sizes, so convert from window pixels first.
+    fn resize_panel(&mut self, x: Pixels, window: &Window, cx: &mut Context<Self>) {
+        let Some(target) = self.resizing else {
+            return;
+        };
         let s = self.ui_scale;
-        let max = ((f32::from(window.viewport_size().width) - 200.0) / s - GAP * 2.0)
-            .clamp(SIDEBAR_MIN_WIDTH, SIDEBAR_MAX_WIDTH);
-        let width = (f32::from(x) / s - GAP).clamp(SIDEBAR_MIN_WIDTH, max);
-        if width != self.sidebar_width {
-            self.sidebar_width = width;
-            cx.notify();
+        let vw = f32::from(window.viewport_size().width);
+        match target {
+            ResizeTarget::Sidebar => {
+                let max =
+                    ((vw - 200.0) / s - GAP * 2.0).clamp(SIDEBAR_MIN_WIDTH, SIDEBAR_MAX_WIDTH);
+                let width = (f32::from(x) / s - GAP).clamp(SIDEBAR_MIN_WIDTH, max);
+                if width != self.sidebar_width {
+                    self.sidebar_width = width;
+                    cx.notify();
+                }
+            }
+            ResizeTarget::Detail => {
+                let max = ((vw - 200.0) / s - GAP * 2.0).clamp(DETAIL_MIN_WIDTH, DETAIL_MAX_WIDTH);
+                let width = ((vw - f32::from(x)) / s - GAP).clamp(DETAIL_MIN_WIDTH, max);
+                if width != self.detail_width {
+                    self.detail_width = width;
+                    cx.notify();
+                }
+            }
         }
     }
 
-    /// Shows `message` in the status pill for a moment.
+    fn copy_format(&self) -> Format {
+        if self.plain_copy {
+            Format::Plain
+        } else {
+            Format::Markdown
+        }
+    }
+
+    fn write_copied(&mut self, text: String, what: &str, cx: &mut Context<Self>) {
+        cx.write_to_clipboard(ClipboardItem::new_string(text));
+        if self.plain_copy {
+            self.flash(format!("Copied {what} (plain)"), cx);
+        } else {
+            self.flash(format!("Copied {what}"), cx);
+        }
+    }
+
+    fn toggle_plain_copy(&mut self, cx: &mut Context<Self>) {
+        self.plain_copy = !self.plain_copy;
+        self.save_state();
+        self.flash(
+            if self.plain_copy {
+                "Copy format: plain text"
+            } else {
+                "Copy format: Markdown"
+            },
+            cx,
+        );
+    }
+
+    fn toggle_focus_mode(&mut self, cx: &mut Context<Self>) {
+        self.focus_mode = !self.focus_mode;
+        self.save_state();
+        self.flash(
+            if self.focus_mode {
+                "Focus mode: hiding unrelated"
+            } else {
+                "Focus mode: off"
+            },
+            cx,
+        );
+    }
+
+    fn set_view_mode(&mut self, mode: ViewMode, cx: &mut Context<Self>) {
+        if self.view_mode == mode {
+            return;
+        }
+        self.view_mode = mode;
+        self.save_state();
+        if mode == ViewMode::Chains {
+            self.rebuild_chain_rows();
+        }
+        cx.notify();
+    }
+
+    fn toggle_view_mode(&mut self, cx: &mut Context<Self>) {
+        let next = match self.view_mode {
+            ViewMode::Canvas => ViewMode::Chains,
+            ViewMode::Chains | ViewMode::Compare => ViewMode::Canvas,
+        };
+        self.set_view_mode(next, cx);
+    }
+
+    fn toggle_compare_mode(&mut self, cx: &mut Context<Self>) {
+        let next = if self.view_mode == ViewMode::Compare {
+            ViewMode::Canvas
+        } else {
+            ViewMode::Compare
+        };
+        self.set_view_mode(next, cx);
+    }
+
+    fn scroll_detail(&mut self, dy: f32, cx: &mut Context<Self>) {
+        if self.selected.is_none() {
+            return;
+        }
+        let cur = self.detail_scroll.offset();
+        let max_y = f32::from(self.detail_scroll.max_offset().y).max(0.0);
+        let next_y = (f32::from(cur.y) + dy).clamp(-max_y, 0.0);
+        self.detail_scroll.set_offset(point(cur.x, px(next_y)));
+        cx.notify();
+    }
+
     fn flash(&mut self, message: impl Into<SharedString>, cx: &mut Context<Self>) {
         self.flash = Some(message.into());
         self.flash_id += 1;
@@ -663,51 +1148,87 @@ impl Viewer {
         cx.notify();
     }
 
-    /// Copies the selected proposition to the clipboard as Markdown.
     fn copy_proposition(&mut self, cx: &mut Context<Self>) {
         if let Some(sel) = self.selected {
-            let text = export::proposition(&self.graph.nodes[sel]);
-            cx.write_to_clipboard(ClipboardItem::new_string(text));
-            self.flash("Copied proposition", cx);
+            self.copy_node(sel, cx);
         }
     }
 
-    /// Copies the selected proposition's derivation, to the current trace
-    /// depth, to the clipboard as a Markdown outline.
+    pub(super) fn copy_node(&mut self, node: usize, cx: &mut Context<Self>) {
+        let text = export::proposition_fmt(&self.graph.nodes[node], self.copy_format());
+        self.write_copied(text, "proposition", cx);
+    }
+
     fn copy_derivation(&mut self, cx: &mut Context<Self>) {
-        if let Some(sel) = self.selected {
-            let text = export::derivation(&self.graph, sel, self.trace_depth);
-            cx.write_to_clipboard(ClipboardItem::new_string(text));
-            self.flash("Copied derivation", cx);
+        if let Some(sel) = self.selected
+            && !self.tree.is_empty()
+        {
+            let text =
+                export::derivation_fmt(&self.graph, sel, self.trace_depth, self.copy_format());
+            self.write_copied(text, "derivation", cx);
         }
     }
 
-    /// Pins the selection if it is not pinned, and unpins it if it is.
-    fn toggle_pin(&mut self, cx: &mut Context<Self>) {
-        let Some(sel) = self.selected else {
+    fn copy_all_pins(&mut self, cx: &mut Context<Self>) {
+        if self.pins.is_empty() {
             return;
-        };
-        let message = if let Some(i) = self.pins.iter().position(|&p| p == sel) {
+        }
+        let text = export::propositions(&self.graph, &self.pins, self.copy_format());
+        let label = format!("{} pinned", self.pins.len());
+        self.write_copied(text, &label, cx);
+    }
+
+    pub(super) fn copy_chain(&mut self, chain: usize, cx: &mut Context<Self>) {
+        let text = export::chain(&self.graph, chain, self.copy_format());
+        self.write_copied(text, "chain", cx);
+    }
+
+    fn toggle_pin(&mut self, cx: &mut Context<Self>) {
+        if let Some(sel) = self.selected {
+            self.toggle_pin_node(sel, cx);
+        }
+    }
+
+    pub(super) fn unpin_node(&mut self, node: usize, cx: &mut Context<Self>) {
+        if let Some(i) = self.pins.iter().position(|&p| p == node) {
             self.pins.remove(i);
-            "Unpinned"
-        } else {
-            self.pins.push(sel);
-            "Pinned"
-        };
-        if !self.searching() {
+            if self.query_pinned_only || self.scoped_pinned {
+                self.refresh_search(cx);
+            } else if !self.searching() {
+                self.rebuild_rows();
+            }
+            self.save_state();
+            self.flash("Unpinned", cx);
+        }
+    }
+
+    pub(super) fn clear_pins(&mut self, cx: &mut Context<Self>) {
+        if self.pins.is_empty() {
+            return;
+        }
+        self.pins.clear();
+        if self.query_pinned_only || self.scoped_pinned {
+            self.refresh_search(cx);
+        } else if !self.searching() {
             self.rebuild_rows();
         }
         self.save_state();
-        self.flash(message, cx);
+        self.flash("Cleared pins", cx);
     }
 
-    /// Copies the selected proposition's consequence tree, to the current
-    /// depth, to the clipboard as a Markdown outline.
+    fn jump_pin(&mut self, n: usize, cx: &mut Context<Self>) {
+        if let Some(&node) = self.pins.get(n.wrapping_sub(1)) {
+            self.select(Some(node), true, true, cx);
+        }
+    }
+
     fn copy_consequences(&mut self, cx: &mut Context<Self>) {
-        if let Some(sel) = self.selected {
-            let text = export::consequences(&self.graph, sel, self.trace_depth);
-            cx.write_to_clipboard(ClipboardItem::new_string(text));
-            self.flash("Copied consequences", cx);
+        if let Some(sel) = self.selected
+            && !self.consequences.is_empty()
+        {
+            let text =
+                export::consequences_fmt(&self.graph, sel, self.trace_depth, self.copy_format());
+            self.write_copied(text, "consequences", cx);
         }
     }
 
@@ -750,27 +1271,37 @@ impl Viewer {
         self.picking_path = false;
         self.save_state();
         self.refresh_selection();
+        if (self.detail_tab == DetailTab::Derivation && self.tree.is_empty())
+            || (self.detail_tab == DetailTab::Consequences && self.consequences.is_empty())
+        {
+            self.detail_tab = DetailTab::Direct;
+        }
+        if self.chains_only_selected {
+            self.rebuild_chain_rows();
+        }
         self.detail_scroll.set_offset(point(px(0.0), px(0.0)));
         if let Some(node) = node {
             self.reveal_in_list(node, None);
-            if center {
+            if center && self.view_mode == ViewMode::Canvas {
                 self.frame_selection();
             }
         }
         cx.notify();
     }
 
-    /// Deselects, turning every node and chain back on.
     fn clear_selection(&mut self, cx: &mut Context<Self>) {
         self.select(None, true, false, cx);
     }
 
-    /// Recomputes the highlight and the derivation and consequence trees
-    /// for the selection.
     fn refresh_selection(&mut self) {
         self.highlight = Rc::new(match (&self.path, self.selected) {
-            (Some((_, steps)), Some(sel)) => Highlight::path(&self.graph, sel, steps),
-            _ => Highlight::compute(&self.graph, self.selected, self.trace_depth),
+            (Some(active), Some(sel)) => Highlight::path(&self.graph, sel, &active.steps),
+            (_, Some(_)) => Highlight::compute(&self.graph, self.selected, self.trace_depth),
+            (_, None) if self.searching() => {
+                let matched: Vec<usize> = self.hits.iter().map(|h| h.node).collect();
+                Highlight::search(&self.graph, &matched)
+            }
+            (_, None) => Highlight::compute(&self.graph, None, self.trace_depth),
         });
         (self.tree, self.consequences) = match self.selected {
             Some(node) => (
@@ -788,10 +1319,7 @@ impl Viewer {
         }
     }
 
-    /// Returns the propositions one step from the selection, in the order
-    /// the detail card lists them: the premises of each argument for it,
-    /// then the conclusions it supports. Each appears once, at its first
-    /// position. The first nine are what the number keys jump to.
+    // First nine distinct 1-step neighbors in detail-card order, bound to keys 1-9.
     fn jump_targets(&self) -> Vec<usize> {
         let Some(sel) = self.selected else {
             return Vec::new();
@@ -805,26 +1333,24 @@ impl Viewer {
             .premise_of
             .iter()
             .map(|&c| self.graph.chains[c].conclusion);
-        let mut out = Vec::new();
+        let mut out = Vec::with_capacity(9);
         for n in premises.chain(conclusions) {
             if !out.contains(&n) {
                 out.push(n);
+                if out.len() == 9 {
+                    break;
+                }
             }
         }
         out
     }
 
-    /// Selects and frames the `n`th (1-based) entry of
-    /// [`Viewer::jump_targets`], if there is one.
     fn jump(&mut self, n: usize, cx: &mut Context<Self>) {
         if let Some(&node) = self.jump_targets().get(n.wrapping_sub(1)) {
             self.select(Some(node), true, true, cx);
         }
     }
 
-    /// Starts picking the target of a path from the selection: the next
-    /// proposition chosen in the sidebar or on the canvas becomes the
-    /// target. Does nothing without a selection.
     fn start_path_pick(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.selected.is_none() {
             return;
@@ -838,9 +1364,47 @@ impl Viewer {
         cx.notify();
     }
 
-    /// Finds and shows the path from the selection to `target`, framing it,
-    /// or reports that there is none.
-    fn set_path_target(&mut self, target: usize, cx: &mut Context<Self>) {
+    fn jump_back_to(&mut self, back_ix: usize, cx: &mut Context<Self>) {
+        if back_ix >= self.back.len() {
+            return;
+        }
+        let target = self.back[back_ix];
+        self.forward.push(self.selected);
+        for entry in self.back.drain(back_ix + 1..).rev() {
+            self.forward.push(entry);
+        }
+        self.back.pop();
+        self.select(target, false, true, cx);
+    }
+
+    fn compute_path(&self, sel: usize, target: usize, prefer_causal: bool) -> Option<ActivePath> {
+        let causal = self.graph.shortest_causal_path(sel, target);
+        let has_causal = causal.is_some();
+        if prefer_causal && let Some((steps, forward)) = causal {
+            return Some(ActivePath {
+                target,
+                steps,
+                causal_forward: Some(forward),
+                has_causal: true,
+            });
+        }
+        let steps = self.graph.shortest_path(sel, target)?;
+        let causal_forward = if steps.iter().all(|s| s.supports) {
+            Some(true)
+        } else if steps.iter().all(|s| !s.supports) {
+            Some(false)
+        } else {
+            None
+        };
+        Some(ActivePath {
+            target,
+            steps,
+            causal_forward,
+            has_causal,
+        })
+    }
+
+    pub(super) fn set_path_target(&mut self, target: usize, cx: &mut Context<Self>) {
         self.picking_path = false;
         self.replace_query = true;
         let Some(sel) = self.selected else {
@@ -850,9 +1414,9 @@ impl Viewer {
             cx.notify();
             return;
         }
-        match self.graph.shortest_path(sel, target) {
-            Some(steps) => {
-                self.path = Some((target, steps));
+        match self.compute_path(sel, target, true) {
+            Some(active) => {
+                self.path = Some(active);
                 self.refresh_selection();
                 self.frame_path();
                 cx.notify();
@@ -864,38 +1428,59 @@ impl Viewer {
         }
     }
 
-    /// Hides the path, returning to the selection's own highlight.
+    fn toggle_path_mode(&mut self, cx: &mut Context<Self>) {
+        let (Some(sel), Some(active)) = (self.selected, &self.path) else {
+            return;
+        };
+        let next_causal = active.causal_forward.is_none();
+        if let Some(updated) = self.compute_path(sel, active.target, next_causal) {
+            self.path = Some(updated);
+            self.refresh_selection();
+            self.frame_path();
+            cx.notify();
+        }
+    }
+
     fn clear_path(&mut self, cx: &mut Context<Self>) {
         self.path = None;
         self.refresh_selection();
         cx.notify();
     }
 
-    /// Glides the camera to frame the selection and the whole path.
     fn frame_path(&mut self) {
-        let (Some(sel), Some((_, steps))) = (self.selected, &self.path) else {
+        let (Some(sel), Some(active)) = (self.selected, &self.path) else {
             return;
         };
-        let mut min = self.graph.nodes[sel].pos;
-        let mut max = min;
-        for step in steps {
-            let p = self.graph.nodes[step.node].pos;
-            for i in 0..2 {
-                min[i] = min[i].min(p[i]);
-                max[i] = max[i].max(p[i]);
-            }
-        }
-        let target = Camera::fit((min, max), self.last_canvas_size(), self.insets());
+        let bounds = bounds_of(
+            std::iter::once(self.graph.nodes[sel].pos)
+                .chain(active.steps.iter().map(|s| self.graph.nodes[s.node].pos)),
+        )
+        .expect("sel is always included");
+        let target = Camera::fit(bounds, self.last_canvas_size(), self.insets());
         self.animate_to(target);
     }
 
-    /// Copies the shown path to the clipboard as a Markdown list.
     fn copy_path(&mut self, cx: &mut Context<Self>) {
-        if let (Some(sel), Some((_, steps))) = (self.selected, &self.path) {
-            let text = export::path(&self.graph, sel, steps);
-            cx.write_to_clipboard(ClipboardItem::new_string(text));
-            self.flash("Copied path", cx);
+        if let (Some(sel), Some(active)) = (self.selected, &self.path) {
+            let text = export::path_fmt(&self.graph, sel, &active.steps, self.copy_format());
+            self.write_copied(text, "path", cx);
         }
+    }
+
+    fn frame_highlighted(&mut self, cx: &mut Context<Self>) {
+        let Some(bounds) = bounds_of(
+            self.highlight
+                .nodes
+                .iter()
+                .enumerate()
+                .filter(|&(_, &r)| r != Role::None)
+                .map(|(ix, _)| self.graph.nodes[ix].pos),
+        ) else {
+            return;
+        };
+        let target = Camera::fit(bounds, self.last_canvas_size(), self.insets());
+        self.animate_to(target);
+        cx.notify();
     }
 
     fn go_forward(&mut self, cx: &mut Context<Self>) {
@@ -912,8 +1497,6 @@ impl Viewer {
         cx.notify();
     }
 
-    // ---- Camera ----
-
     fn animate_to(&mut self, target: Camera) {
         self.auto_fit = None;
         self.animation = Some(CameraAnimation {
@@ -923,34 +1506,28 @@ impl Viewer {
         });
     }
 
-    /// Glides the camera to frame the selected node together with its
-    /// direct premises and the conclusions it directly supports.
-    ///
-    /// The camera never zooms out past the current zoom to fit distant
-    /// neighbors, unless the current zoom is above 1.5; zooming far out to
-    /// frame one long edge would lose the reader's place.
+    // Frames the selection and its 1-step neighbors without zooming out past
+    // the current zoom (capped at 1.5) so one long edge does not lose context.
     fn frame_selection(&mut self) {
         let Some(sel) = self.selected else {
             return;
         };
         let graph = &self.graph;
-        let mut min = graph.nodes[sel].pos;
-        let mut max = min;
-        let mut count = 0;
-        for n in graph.neighbors(sel) {
-            let p = graph.nodes[n].pos;
-            for i in 0..2 {
-                min[i] = min[i].min(p[i]);
-                max[i] = max[i].max(p[i]);
-            }
-            count += 1;
-        }
+        let mut count = 0usize;
+        let bounds = bounds_of(std::iter::once(graph.nodes[sel].pos).chain(
+            graph.neighbors(sel).map(|n| {
+                count += 1;
+                graph.nodes[n].pos
+            }),
+        ))
+        .expect("sel is always included");
         let size = self.last_canvas_size();
         let insets = self.insets();
         let target = if count == 0 {
             Camera::centered_at(graph.nodes[sel].pos, self.camera.zoom, insets)
         } else {
-            let fitted = Camera::fit((min, max), size, insets);
+            let (min, max) = bounds;
+            let fitted = Camera::fit(bounds, size, insets);
             let zoom = fitted.zoom.min(self.camera.zoom.max(1.5));
             Camera::centered_at(
                 [(min[0] + max[0]) / 2.0, (min[1] + max[1]) / 2.0],
@@ -961,8 +1538,6 @@ impl Viewer {
         self.animate_to(target);
     }
 
-    /// Returns the canvas size as of the last paint, or a guess before the
-    /// first one.
     fn last_canvas_size(&self) -> [f32; 2] {
         self.canvas_bounds
             .get()
@@ -970,22 +1545,16 @@ impl Viewer {
             .unwrap_or([800.0, 600.0])
     }
 
-    /// Glides the camera to frame every node of chat `chat`.
     fn frame_chat(&mut self, chat: usize, cx: &mut Context<Self>) {
-        let nodes = &self.graph.chats[chat].nodes;
-        let Some(&first) = nodes.first() else {
+        let Some(bounds) = bounds_of(
+            self.graph.chats[chat]
+                .nodes
+                .iter()
+                .map(|&ix| self.graph.nodes[ix].pos),
+        ) else {
             return;
         };
-        let mut min = self.graph.nodes[first].pos;
-        let mut max = min;
-        for &ix in nodes {
-            let p = self.graph.nodes[ix].pos;
-            for i in 0..2 {
-                min[i] = min[i].min(p[i]);
-                max[i] = max[i].max(p[i]);
-            }
-        }
-        let target = Camera::fit((min, max), self.last_canvas_size(), self.insets());
+        let target = Camera::fit(bounds, self.last_canvas_size(), self.insets());
         self.animate_to(target);
         cx.notify();
     }
@@ -1004,7 +1573,13 @@ impl Viewer {
         let key = ks.key.as_str();
         let ctrl = m.control || m.platform;
 
-        let handled = if ctrl && !m.alt && matches!(key, "k" | "f" | "l") {
+        let handled = if key == "escape" {
+            self.handle_escape(window, cx);
+            true
+        } else if key == "f5" {
+            self.reload_graph(true, cx);
+            true
+        } else if ctrl && !m.alt && matches!(key, "k" | "f" | "l") {
             self.focus_search(true, window, cx);
             true
         } else if ctrl && key == "b" {
@@ -1013,6 +1588,21 @@ impl Viewer {
         } else if ctrl && key == "t" {
             self.toggle_theme(cx);
             true
+        } else if ctrl && m.shift && matches!(key, "m" | "M") {
+            self.toggle_plain_copy(cx);
+            true
+        } else if ctrl && key == "m" {
+            self.toggle_view_mode(cx);
+            true
+        } else if ctrl && key == "e" {
+            self.toggle_compare_mode(cx);
+            true
+        } else if ctrl && key == "v" {
+            self.paste_into_search(window, cx);
+            true
+        } else if ctrl && key == "h" {
+            self.toggle_focus_mode(cx);
+            true
         } else if ctrl && key == "r" {
             if self.picking_path {
                 self.cancel_path_pick(cx);
@@ -1020,12 +1610,24 @@ impl Viewer {
                 self.start_path_pick(window, cx);
             }
             true
-        } else if ctrl && matches!(key, "c" | "C") && self.selected.is_some() {
-            if m.shift {
-                self.copy_derivation(cx);
+        } else if ctrl && matches!(key, "c" | "C") {
+            if self.search_focus.is_focused(window) && self.replace_query && !self.query.is_empty()
+            {
+                cx.write_to_clipboard(ClipboardItem::new_string(self.query.clone()));
+                self.flash("Copied query", cx);
+                true
+            } else if self.selected.is_some() {
+                if m.shift {
+                    self.copy_derivation(cx);
+                } else {
+                    self.copy_proposition(cx);
+                }
+                true
             } else {
-                self.copy_proposition(cx);
+                false
             }
+        } else if let Some(n) = digit(key).filter(|_| ctrl && !m.alt && !m.shift) {
+            self.jump_pin(n, cx);
             true
         } else if let Some(n) = digit(key).filter(|_| m.alt && !ctrl) {
             // Alt-digits work from the search field too, where plain digits
@@ -1066,8 +1668,46 @@ impl Viewer {
         }
     }
 
-    /// Handles a key press while the search field has focus. Returns whether
-    /// the key was used.
+    fn paste_into_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(item) = cx.read_from_clipboard() else {
+            return;
+        };
+        let Some(raw) = item.text() else {
+            return;
+        };
+        let cleaned: String = raw
+            .chars()
+            .map(|c| if c.is_control() { ' ' } else { c })
+            .collect();
+        let cleaned = cleaned.split_whitespace().collect::<Vec<_>>().join(" ");
+        if cleaned.is_empty() {
+            return;
+        }
+        if self.search_focus.is_focused(window) {
+            self.insert_query_text(&cleaned, cx);
+        } else {
+            self.sidebar_open = true;
+            window.focus(&self.search_focus, cx);
+            self.set_query(cleaned, None, cx);
+        }
+    }
+
+    fn insert_query_text(&mut self, text: &str, cx: &mut Context<Self>) {
+        if text.is_empty() {
+            return;
+        }
+        let (mut next, pos) = if self.replace_query {
+            (String::new(), 0)
+        } else {
+            (
+                self.query.clone(),
+                clamp_char_boundary(&self.query, self.query_cursor),
+            )
+        };
+        next.insert_str(pos, text);
+        self.set_query(next, Some(pos + text.len()), cx);
+    }
+
     fn search_key(
         &mut self,
         event: &KeyDownEvent,
@@ -1078,15 +1718,6 @@ impl Viewer {
         let m = ks.modifiers;
         let ctrl = m.control || m.platform;
         match ks.key.as_str() {
-            "escape" => {
-                if !self.query.is_empty() {
-                    self.set_query(String::new(), cx);
-                } else if self.picking_path {
-                    self.cancel_path_pick(cx);
-                } else {
-                    self.focus_canvas(window, cx);
-                }
-            }
             "enter" => {
                 let was_searching = self.searching();
                 self.activate_row(self.cursor, cx);
@@ -1099,13 +1730,39 @@ impl Viewer {
             "down" => self.move_cursor(1, cx),
             "pageup" => self.move_cursor(-10, cx),
             "pagedown" => self.move_cursor(10, cx),
+            "home" => {
+                self.replace_query = false;
+                self.query_cursor = 0;
+                cx.notify();
+            }
+            "end" => {
+                self.replace_query = false;
+                self.query_cursor = self.query.len();
+                cx.notify();
+            }
             "left" => {
-                if let Some(g) = self.cursor_group() {
+                if !self.query.is_empty() {
+                    if self.replace_query {
+                        self.replace_query = false;
+                        self.query_cursor = 0;
+                    } else {
+                        self.query_cursor = prev_char_boundary(&self.query, self.query_cursor);
+                    }
+                    cx.notify();
+                } else if let Some(g) = self.cursor_group() {
                     self.set_group_collapsed(g, true, cx);
                 }
             }
             "right" => {
-                if let Some(&ListRow::Group(g)) = self.rows.get(self.cursor) {
+                if !self.query.is_empty() {
+                    if self.replace_query {
+                        self.replace_query = false;
+                        self.query_cursor = self.query.len();
+                    } else {
+                        self.query_cursor = next_char_boundary(&self.query, self.query_cursor);
+                    }
+                    cx.notify();
+                } else if let Some(&ListRow::Group(g)) = self.rows.get(self.cursor) {
                     self.set_group_collapsed(g, false, cx);
                 }
             }
@@ -1113,24 +1770,45 @@ impl Viewer {
             "n" if ctrl => self.move_cursor(1, cx),
             "a" if ctrl => {
                 self.replace_query = !self.query.is_empty();
+                self.query_cursor = self.query.len();
                 cx.notify();
             }
-            "u" if ctrl => self.set_query(String::new(), cx),
+            "u" if ctrl => self.set_query(String::new(), Some(0), cx),
+            "delete" => {
+                if self.replace_query {
+                    self.set_query(String::new(), Some(0), cx);
+                } else if self.query_cursor < self.query.len() {
+                    let cur = clamp_char_boundary(&self.query, self.query_cursor);
+                    let end = next_char_boundary(&self.query, cur);
+                    let mut next = self.query.clone();
+                    next.replace_range(cur..end, "");
+                    self.set_query(next, Some(cur), cx);
+                }
+            }
             "backspace" => {
-                let next = if self.replace_query {
-                    String::new()
-                } else if ctrl {
-                    delete_word(&self.query)
-                } else {
-                    let mut q = self.query.clone();
-                    q.pop();
-                    q
-                };
-                self.set_query(next, cx);
+                if self.replace_query {
+                    self.set_query(String::new(), Some(0), cx);
+                } else if self.query_cursor > 0 {
+                    let cur = clamp_char_boundary(&self.query, self.query_cursor);
+                    if ctrl {
+                        let kept = delete_word(&self.query[..cur]);
+                        let mut next = kept.clone();
+                        next.push_str(&self.query[cur..]);
+                        self.set_query(next, Some(kept.len()), cx);
+                    } else {
+                        let prev = prev_char_boundary(&self.query, cur);
+                        let mut next = self.query.clone();
+                        next.replace_range(prev..cur, "");
+                        self.set_query(next, Some(prev), cx);
+                    }
+                }
             }
             "w" if ctrl => {
-                let next = delete_word(&self.query);
-                self.set_query(next, cx);
+                let cur = clamp_char_boundary(&self.query, self.query_cursor);
+                let kept = delete_word(&self.query[..cur]);
+                let mut next = kept.clone();
+                next.push_str(&self.query[cur..]);
+                self.set_query(next, Some(kept.len()), cx);
             }
             _ => {
                 if ctrl {
@@ -1142,20 +1820,12 @@ impl Viewer {
                 if text.is_empty() || text.chars().any(char::is_control) {
                     return false;
                 }
-                let mut next = if self.replace_query {
-                    String::new()
-                } else {
-                    self.query.clone()
-                };
-                next.push_str(text);
-                self.set_query(next, cx);
+                self.insert_query_text(text, cx);
             }
         }
         true
     }
 
-    /// Handles a key press while the canvas has focus. Returns whether the
-    /// key was used.
     fn canvas_key(
         &mut self,
         event: &KeyDownEvent,
@@ -1166,30 +1836,83 @@ impl Viewer {
         let m = ks.modifiers;
         let ctrl = m.control || m.platform;
         let step = 80.0;
+        let chains_mode = self.view_mode == ViewMode::Chains;
         match ks.key.as_str() {
-            "escape" => {
-                if self.picking_path {
-                    self.cancel_path_pick(cx);
-                } else if self.path.is_some() {
-                    self.clear_path(cx);
-                } else {
-                    self.clear_selection(cx);
-                }
-            }
             "tab" | "/" => self.focus_search(true, window, cx),
             "enter" => {
-                self.frame_selection();
+                if chains_mode {
+                    self.activate_chain_row(self.chain_cursor, cx);
+                } else if m.shift {
+                    self.frame_highlighted(cx);
+                } else {
+                    self.frame_selection();
+                    cx.notify();
+                }
+            }
+            "space" if chains_mode => self.toggle_chain_cursor(cx),
+            "backspace" => self.go_back(cx),
+            "left" => {
+                if chains_mode {
+                    self.collapse_chain_cursor(cx);
+                } else {
+                    self.pan(step, 0.0, cx);
+                }
+            }
+            "right" => {
+                if chains_mode {
+                    self.expand_chain_cursor(cx);
+                } else {
+                    self.pan(-step, 0.0, cx);
+                }
+            }
+            "up" => {
+                if chains_mode {
+                    self.move_chain_cursor(-1, cx);
+                } else {
+                    self.pan(0.0, step, cx);
+                }
+            }
+            "down" => {
+                if chains_mode {
+                    self.move_chain_cursor(1, cx);
+                } else {
+                    self.pan(0.0, -step, cx);
+                }
+            }
+            "pageup" => {
+                if chains_mode {
+                    self.move_chain_cursor(-8, cx);
+                } else {
+                    self.scroll_detail(180.0, cx);
+                }
+            }
+            "pagedown" => {
+                if chains_mode {
+                    self.move_chain_cursor(8, cx);
+                } else {
+                    self.scroll_detail(-180.0, cx);
+                }
+            }
+            "j" if !ctrl && !m.alt && self.selected.is_some() => {
+                self.scroll_detail(-90.0, cx);
+            }
+            "k" if !ctrl && !m.alt && self.selected.is_some() => {
+                self.scroll_detail(90.0, cx);
+            }
+            "[" if !ctrl && !m.alt && self.selected.is_some() => {
+                self.detail_tab = self.detail_tab.prev();
+                self.detail_scroll.set_offset(point(px(0.0), px(0.0)));
                 cx.notify();
             }
-            "backspace" => self.go_back(cx),
-            "left" => self.pan(step, 0.0, cx),
-            "right" => self.pan(-step, 0.0, cx),
-            "up" => self.pan(0.0, step, cx),
-            "down" => self.pan(0.0, -step, cx),
+            "]" if !ctrl && !m.alt && self.selected.is_some() => {
+                self.detail_tab = self.detail_tab.next();
+                self.detail_scroll.set_offset(point(px(0.0), px(0.0)));
+                cx.notify();
+            }
             "=" | "+" if ctrl => self.zoom_center(1.25, cx),
             "-" if ctrl => self.zoom_center(0.8, cx),
-            key if !ctrl && digit(key).is_some() => {
-                self.jump(digit(key).expect("checked by the guard"), cx);
+            key if !ctrl && let Some(n) = digit(key) => {
+                self.jump(n, cx);
             }
             _ if ks.key_char.as_deref() == Some("?") => {
                 self.help_open = !self.help_open;
@@ -1208,10 +1931,17 @@ impl Viewer {
                 // Typing on the canvas starts a search, as in the sidebar.
                 self.sidebar_open = true;
                 window.focus(&self.search_focus, cx);
-                self.set_query(text.to_string(), cx);
+                self.set_query(text.to_string(), None, cx);
             }
         }
         true
+    }
+
+    fn hit_test(&self, bounds: &Bounds<Pixels>, pos: Point<Pixels>) -> Option<usize> {
+        let hide_unrelated = self.focus_mode && self.highlight.dimming;
+        graph_view::hit_test_matching(&self.graph, &self.camera, bounds, pos, |ix| {
+            !hide_unrelated || self.highlight.nodes[ix] != Role::None
+        })
     }
 
     fn pan(&mut self, dx: f32, dy: f32, cx: &mut Context<Self>) {
@@ -1236,28 +1966,40 @@ impl Viewer {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.context_menu = None;
         window.focus(&self.root_focus, cx);
         self.animation = None;
+        if event.modifiers.alt
+            && event.button == MouseButton::Left
+            && let Some(bounds) = self.canvas_bounds.get()
+            && let Some(node) = self.hit_test(&bounds, event.position)
+        {
+            self.toggle_pin_node(node, cx);
+            return;
+        }
         self.drag = Some(Drag {
+            button: event.button,
             origin: event.position,
             last: event.position,
             moved: false,
         });
-        if event.click_count == 2
+        if event.button == MouseButton::Left
+            && event.click_count == 2
             && !self.picking_path
             && let Some(bounds) = self.canvas_bounds.get()
-            && let Some(node) =
-                graph_view::hit_test(&self.graph, &self.camera, &bounds, event.position)
         {
-            self.select(Some(node), true, true, cx);
+            if let Some(node) = self.hit_test(&bounds, event.position) {
+                self.select(Some(node), true, true, cx);
+            } else if self.show_regions {
+                let world = self.camera.to_world(event.position, &bounds);
+                if let Some(chat) = self.regions.hit_test(world) {
+                    self.frame_chat(chat, cx);
+                }
+            }
         }
         cx.notify();
     }
 
-    /// Updates the hovered node as the pointer moves over the canvas.
-    ///
-    /// Panning is handled by [`Viewer::drag_move`] instead, which keeps
-    /// receiving moves while the pointer is over a panel.
     fn canvas_mouse_move(
         &mut self,
         event: &MouseMoveEvent,
@@ -1270,14 +2012,13 @@ impl Viewer {
         let Some(bounds) = self.canvas_bounds.get() else {
             return;
         };
-        let hovered = graph_view::hit_test(&self.graph, &self.camera, &bounds, event.position);
+        let hovered = self.hit_test(&bounds, event.position);
         if hovered != self.hovered {
             self.hovered = hovered;
             cx.notify();
         }
     }
 
-    /// Pans the camera for a pointer move during a press on the canvas.
     fn drag_move(
         &mut self,
         position: Point<Pixels>,
@@ -1287,7 +2028,7 @@ impl Viewer {
         let Some(drag) = &mut self.drag else {
             return;
         };
-        if pressed != Some(MouseButton::Left) {
+        if pressed != Some(drag.button) {
             // The release happened outside the window, so no up event came.
             self.drag = None;
             cx.notify();
@@ -1308,9 +2049,6 @@ impl Viewer {
         }
     }
 
-    /// Ends a press on the canvas. A press that never became a drag is a
-    /// click: on a node it selects the node, and on empty canvas it
-    /// deselects.
     fn drag_end(&mut self, position: Point<Pixels>, cx: &mut Context<Self>) {
         let Some(drag) = self.drag.take() else {
             return;
@@ -1318,14 +2056,30 @@ impl Viewer {
         if !drag.moved
             && let Some(bounds) = self.canvas_bounds.get()
         {
-            match graph_view::hit_test(&self.graph, &self.camera, &bounds, position) {
-                Some(node) if self.picking_path => self.set_path_target(node, cx),
-                Some(node) => self.select(Some(node), true, false, cx),
-                None if self.picking_path => self.cancel_path_pick(cx),
-                None => self.clear_selection(cx),
+            match (drag.button, self.hit_test(&bounds, position)) {
+                (MouseButton::Middle, Some(node)) => self.toggle_pin_node(node, cx),
+                (MouseButton::Middle, None) => {}
+                (_, Some(node)) if self.picking_path => self.set_path_target(node, cx),
+                (_, Some(node)) => self.select(Some(node), true, false, cx),
+                (_, None) if self.picking_path => self.cancel_path_pick(cx),
+                (_, None) => self.clear_selection(cx),
             }
         }
         cx.notify();
+    }
+
+    fn canvas_right_click(
+        &mut self,
+        event: &MouseDownEvent,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let target = self
+            .canvas_bounds
+            .get()
+            .and_then(|b| self.hit_test(&b, event.position))
+            .map_or(ContextMenuTarget::Canvas, ContextMenuTarget::Node);
+        self.open_context_menu(event.position, target, cx);
     }
 
     fn canvas_scroll(&mut self, event: &ScrollEvent, _window: &mut Window, cx: &mut Context<Self>) {
@@ -1457,7 +2211,51 @@ fn consequence_rows(graph: &Graph, root: usize, max_depth: usize) -> Vec<TreeRow
     rows
 }
 
-/// Returns the number keyed by `key` if it is one of `1` to `9`.
+fn bounds_of(points: impl IntoIterator<Item = [f32; 2]>) -> Option<([f32; 2], [f32; 2])> {
+    let mut iter = points.into_iter();
+    let first = iter.next()?;
+    let (mut min, mut max) = (first, first);
+    for p in iter {
+        min[0] = min[0].min(p[0]);
+        min[1] = min[1].min(p[1]);
+        max[0] = max[0].max(p[0]);
+        max[1] = max[1].max(p[1]);
+    }
+    Some((min, max))
+}
+
+fn clamp_char_boundary(s: &str, mut ix: usize) -> usize {
+    ix = ix.min(s.len());
+    while ix > 0 && !s.is_char_boundary(ix) {
+        ix -= 1;
+    }
+    ix
+}
+
+fn prev_char_boundary(s: &str, ix: usize) -> usize {
+    let mut i = clamp_char_boundary(s, ix);
+    if i == 0 {
+        return 0;
+    }
+    i -= 1;
+    while i > 0 && !s.is_char_boundary(i) {
+        i -= 1;
+    }
+    i
+}
+
+fn next_char_boundary(s: &str, ix: usize) -> usize {
+    let mut i = clamp_char_boundary(s, ix);
+    if i >= s.len() {
+        return s.len();
+    }
+    i += 1;
+    while i < s.len() && !s.is_char_boundary(i) {
+        i += 1;
+    }
+    i
+}
+
 fn digit(key: &str) -> Option<usize> {
     match key.as_bytes() {
         [d @ b'1'..=b'9'] => Some(usize::from(d - b'0')),
@@ -1465,8 +2263,6 @@ fn digit(key: &str) -> Option<usize> {
     }
 }
 
-/// Returns `s` with its last word removed, keeping the whitespace before it,
-/// as `ctrl-w` does in a terminal.
 fn delete_word(s: &str) -> String {
     let trimmed = s.trim_end();
     match trimmed.rfind(char::is_whitespace) {
@@ -1475,7 +2271,6 @@ fn delete_word(s: &str) -> String {
     }
 }
 
-/// Formats how long ago something happened, given the elapsed time `d`.
 fn format_age(d: Duration) -> String {
     let s = d.as_secs();
     match s {
@@ -1513,5 +2308,17 @@ mod tests {
         assert_eq!(format_age(Duration::from_secs(150)), "2 min ago");
         assert_eq!(format_age(Duration::from_secs(7200)), "2 h ago");
         assert_eq!(format_age(Duration::from_secs(3 * 86_400)), "3 days ago");
+    }
+
+    #[test]
+    fn cursor_navigation_respects_utf8_boundaries() {
+        let s = "a\u{e6}b";
+        assert_eq!(next_char_boundary(s, 0), 1);
+        assert_eq!(next_char_boundary(s, 1), 3);
+        assert_eq!(next_char_boundary(s, 3), 4);
+        assert_eq!(prev_char_boundary(s, 4), 3);
+        assert_eq!(prev_char_boundary(s, 3), 1);
+        assert_eq!(prev_char_boundary(s, 1), 0);
+        assert_eq!(clamp_char_boundary(s, 2), 1);
     }
 }

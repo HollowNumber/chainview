@@ -71,68 +71,64 @@ impl ThemeKind {
 
 /// The colors of one theme, named by what they are used for.
 ///
-/// Every color is opaque. Drawing code that needs translucency applies it
-/// with [`with_alpha`], so the same theme works for both solid fills and
-/// faded graph elements.
+/// Every color except [`Theme::shadow`] is opaque; use [`with_alpha`] for
+/// translucent fills.
 #[derive(Clone, Copy, Debug)]
 pub struct Theme {
     /// The theme this value was built from.
     pub kind: ThemeKind,
-    /// Display name, such as `"Catppuccin Frappé"`.
-    pub name: &'static str,
     /// Whether the theme has light text on a dark background.
     pub dark: bool,
 
     /// Background of the graph canvas, which fills the window.
-    pub canvas: Rgba,
+    pub canvas: Hsla,
     /// Background of the floating cards drawn over the canvas.
-    pub card: Rgba,
+    pub card: Hsla,
     /// Outline of cards, inputs and dividers.
-    pub border: Rgba,
+    pub border: Hsla,
     /// Background of text inputs and inset blocks inside a card.
-    pub field: Rgba,
+    pub field: Hsla,
     /// Background of a hovered row or button.
-    pub hover: Rgba,
+    pub hover: Hsla,
     /// Background of the keyboard cursor's row in a list.
-    pub active: Rgba,
-    /// Color of the drop shadow under cards. Unlike the other fields, this
-    /// one carries its own alpha, since dark themes need a much stronger
-    /// shadow than light ones to be visible at all.
+    pub active: Hsla,
+    /// Drop shadow under cards, carrying its own alpha since dark themes need
+    /// a stronger shadow than light ones.
     pub shadow: Hsla,
 
     /// Primary text.
-    pub text: Rgba,
+    pub text: Hsla,
     /// Secondary text, such as statements under a name.
-    pub text_muted: Rgba,
+    pub text_muted: Hsla,
     /// Tertiary text, such as section labels and hints.
-    pub text_faint: Rgba,
+    pub text_faint: Hsla,
     /// Accent for focus outlines, the list cursor and toggled controls.
-    pub accent: Rgba,
+    pub accent: Hsla,
     /// Color of the characters a search query matched.
-    pub matched: Rgba,
+    pub matched: Hsla,
     /// Color of warnings, such as nodes without a stored position.
-    pub warning: Rgba,
+    pub warning: Hsla,
 
     /// The selected proposition.
-    pub selected: Rgba,
+    pub selected: Hsla,
     /// Propositions and chains in the derivation of the selection.
-    pub premise: Rgba,
+    pub premise: Hsla,
     /// Conclusions the selection directly supports.
-    pub consequence: Rgba,
+    pub consequence: Hsla,
     /// Unhighlighted nodes when nothing is selected.
-    pub node: Rgba,
+    pub node: Hsla,
     /// Unhighlighted nodes while something is selected.
-    pub node_dim: Rgba,
+    pub node_dim: Hsla,
     /// Unhighlighted edges when nothing is selected.
-    pub edge: Rgba,
+    pub edge: Hsla,
     /// Unhighlighted edges while something is selected.
-    pub edge_dim: Rgba,
+    pub edge_dim: Hsla,
     /// Labels of unhighlighted nodes when nothing is selected.
-    pub label: Rgba,
+    pub label: Hsla,
     /// Labels of unhighlighted nodes while something is selected.
-    pub label_dim: Rgba,
+    pub label_dim: Hsla,
     /// Backing plate behind the labels of highlighted nodes.
-    pub label_plate: Rgba,
+    pub label_plate: Hsla,
 }
 
 /// Converts a `0xRRGGBB` literal to an opaque color.
@@ -166,10 +162,11 @@ pub const fn hex(rgb: u32) -> Rgba {
 ///
 /// assert_eq!(with_alpha(hex(0xffffff), 0.25).a, 0.25);
 /// ```
-pub fn with_alpha(color: Rgba, alpha: f32) -> Hsla {
-    let mut c: Hsla = color.into();
-    c.a = alpha;
-    c
+pub fn with_alpha(color: impl Into<Hsla>, alpha: f32) -> Hsla {
+    Hsla {
+        a: alpha,
+        ..color.into()
+    }
 }
 
 /// Returns the hue, in degrees, of the region for the chat with id `id`.
@@ -221,31 +218,30 @@ impl Theme {
     pub fn frappe() -> Self {
         Self {
             kind: ThemeKind::Frappe,
-            name: "Catppuccin Frappé",
             dark: true,
-            canvas: hex(0x303446), // base
-            card: hex(0x292c3c),   // mantle
-            border: hex(0x414559), // surface0
-            field: hex(0x232634),  // crust
-            hover: hex(0x414559),  // surface0
-            active: hex(0x414559), // surface0
+            canvas: hex(0x303446).into(), // base
+            card: hex(0x292c3c).into(),   // mantle
+            border: hex(0x414559).into(), // surface0
+            field: hex(0x232634).into(),  // crust
+            hover: hex(0x414559).into(),  // surface0
+            active: hex(0x414559).into(), // surface0
             shadow: gpui::hsla(0.0, 0.0, 0.0, 0.35),
-            text: hex(0xc6d0f5),        // text
-            text_muted: hex(0xa5adce),  // subtext0
-            text_faint: hex(0x838ba7),  // overlay1
-            accent: hex(0xca9ee6),      // mauve
-            matched: hex(0xef9f76),     // peach
-            warning: hex(0xe5c890),     // yellow
-            selected: hex(0xef9f76),    // peach
-            premise: hex(0x8caaee),     // blue
-            consequence: hex(0xa6d189), // green
-            node: hex(0xbabbf1),        // lavender
-            node_dim: hex(0x626880),    // surface2
-            edge: hex(0x737994),        // overlay0
-            edge_dim: hex(0x51576d),    // surface1
-            label: hex(0xa5adce),       // subtext0
-            label_dim: hex(0x838ba7),   // overlay1
-            label_plate: hex(0x232634), // crust
+            text: hex(0xc6d0f5).into(),        // text
+            text_muted: hex(0xa5adce).into(),  // subtext0
+            text_faint: hex(0x838ba7).into(),  // overlay1
+            accent: hex(0xca9ee6).into(),      // mauve
+            matched: hex(0xef9f76).into(),     // peach
+            warning: hex(0xe5c890).into(),     // yellow
+            selected: hex(0xef9f76).into(),    // peach
+            premise: hex(0x8caaee).into(),     // blue
+            consequence: hex(0xa6d189).into(), // green
+            node: hex(0xbabbf1).into(),        // lavender
+            node_dim: hex(0x626880).into(),    // surface2
+            edge: hex(0x737994).into(),        // overlay0
+            edge_dim: hex(0x51576d).into(),    // surface1
+            label: hex(0xa5adce).into(),       // subtext0
+            label_dim: hex(0x838ba7).into(),   // overlay1
+            label_plate: hex(0x232634).into(), // crust
         }
     }
 
@@ -253,31 +249,30 @@ impl Theme {
     pub fn latte() -> Self {
         Self {
             kind: ThemeKind::Latte,
-            name: "Catppuccin Latte",
             dark: false,
-            canvas: hex(0xe6e9ef), // mantle
-            card: hex(0xeff1f5),   // base
-            border: hex(0xccd0da), // surface0
-            field: hex(0xe6e9ef),  // mantle
-            hover: hex(0xdce0e8),  // crust
-            active: hex(0xccd0da), // surface0
+            canvas: hex(0xe6e9ef).into(), // mantle
+            card: hex(0xeff1f5).into(),   // base
+            border: hex(0xccd0da).into(), // surface0
+            field: hex(0xe6e9ef).into(),  // mantle
+            hover: hex(0xdce0e8).into(),  // crust
+            active: hex(0xccd0da).into(), // surface0
             shadow: gpui::hsla(230.0 / 360.0, 0.2, 0.3, 0.14),
-            text: hex(0x4c4f69),        // text
-            text_muted: hex(0x6c6f85),  // subtext0
-            text_faint: hex(0x8c8fa1),  // overlay1
-            accent: hex(0x8839ef),      // mauve
-            matched: hex(0xfe640b),     // peach
-            warning: hex(0xdf8e1d),     // yellow
-            selected: hex(0xfe640b),    // peach
-            premise: hex(0x1e66f5),     // blue
-            consequence: hex(0x40a02b), // green
-            node: hex(0x7287fd),        // lavender
-            node_dim: hex(0xacb0be),    // surface2
-            edge: hex(0x9ca0b0),        // overlay0
-            edge_dim: hex(0xbcc0cc),    // surface1
-            label: hex(0x6c6f85),       // subtext0
-            label_dim: hex(0x8c8fa1),   // overlay1
-            label_plate: hex(0xeff1f5), // base
+            text: hex(0x4c4f69).into(),        // text
+            text_muted: hex(0x6c6f85).into(),  // subtext0
+            text_faint: hex(0x8c8fa1).into(),  // overlay1
+            accent: hex(0x8839ef).into(),      // mauve
+            matched: hex(0xfe640b).into(),     // peach
+            warning: hex(0xdf8e1d).into(),     // yellow
+            selected: hex(0xfe640b).into(),    // peach
+            premise: hex(0x1e66f5).into(),     // blue
+            consequence: hex(0x40a02b).into(), // green
+            node: hex(0x7287fd).into(),        // lavender
+            node_dim: hex(0xacb0be).into(),    // surface2
+            edge: hex(0x9ca0b0).into(),        // overlay0
+            edge_dim: hex(0xbcc0cc).into(),    // surface1
+            label: hex(0x6c6f85).into(),       // subtext0
+            label_dim: hex(0x8c8fa1).into(),   // overlay1
+            label_plate: hex(0xeff1f5).into(), // base
         }
     }
 }

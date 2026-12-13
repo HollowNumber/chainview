@@ -15,10 +15,12 @@
 //! size with `Window::set_rem_size` therefore scales the whole interface,
 //! as zooming does in a browser. Hairline borders stay one pixel wide.
 
+use std::ops::Range;
+
 use gpui::prelude::*;
 use gpui::{
-    AnyView, App, BoxShadow, Div, FontWeight, Rems, SharedString, Stateful, Window, div, point, px,
-    svg,
+    AnyElement, AnyView, App, BoxShadow, Div, FontWeight, HighlightStyle, Rems, SharedString,
+    Stateful, StyledText, Window, div, point, px, svg,
 };
 
 use crate::assets::{Icon, TITLE_FONT_FAMILY};
@@ -48,8 +50,6 @@ pub const TEXT_XS: Rems = u(11.0);
 pub const TEXT_SM: Rems = u(12.5);
 /// Body text.
 pub const TEXT_BASE: Rems = u(14.0);
-/// Emphasized body text.
-pub const TEXT_LG: Rems = u(16.0);
 /// Titles.
 pub const TEXT_XL: Rems = u(20.0);
 
@@ -152,15 +152,14 @@ pub fn icon_button(
     let color = if !enabled {
         with_alpha(theme.text_faint, 0.5)
     } else if toggled {
-        theme.accent.into()
+        theme.accent
     } else {
-        theme.text_muted.into()
+        theme.text_muted
     };
     let hover_text = if toggled { theme.accent } else { theme.text };
     let hover_bg = theme.hover;
-    // An SVG takes its color from its own style only, never from its parent,
-    // so the button's hover state reaches the icon through a hover group.
-    let group: SharedString = "icon-button".into();
+    // SVGs do not inherit parent text color, so propagate hover via a group.
+    let group = SharedString::new_static("icon-button");
     div()
         .id(id)
         .group(group.clone())
@@ -257,6 +256,67 @@ pub fn title(text: impl Into<SharedString>, size: Rems, theme: &Theme, fonts: &F
         .child(text.into())
 }
 
+/// Renders prose with inline `` `code` `` and `**bold**` spans styled.
+pub fn prose(text: &str, theme: &Theme) -> AnyElement {
+    let (plain, spans) = parse_prose(text);
+    if spans.is_empty() {
+        return SharedString::from(plain).into_any_element();
+    }
+    let code_style = HighlightStyle {
+        color: Some(theme.text),
+        background_color: Some(with_alpha(theme.text_faint, 0.18)),
+        font_weight: Some(FontWeight::MEDIUM),
+        ..Default::default()
+    };
+    let bold_style = HighlightStyle {
+        color: Some(theme.text),
+        font_weight: Some(FontWeight::SEMIBOLD),
+        ..Default::default()
+    };
+    StyledText::new(SharedString::from(plain))
+        .with_highlights(
+            spans.into_iter().map(move |(range, is_code)| {
+                (range, if is_code { code_style } else { bold_style })
+            }),
+        )
+        .into_any_element()
+}
+
+fn parse_prose(text: &str) -> (String, Vec<(Range<usize>, bool)>) {
+    if !text.contains('`') && !text.contains("**") {
+        return (text.to_string(), Vec::new());
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut spans: Vec<(Range<usize>, bool)> = Vec::new();
+    let mut rest = text;
+    while !rest.is_empty() {
+        if let Some(after) = rest.strip_prefix('`')
+            && let Some(end) = after.find('`')
+            && end > 0
+        {
+            let start = out.len();
+            out.push_str(&after[..end]);
+            spans.push((start..out.len(), true));
+            rest = &after[end + 1..];
+        } else if let Some(after) = rest.strip_prefix("**")
+            && let Some(end) = after.find("**")
+            && end > 0
+        {
+            let start = out.len();
+            out.push_str(&after[..end]);
+            spans.push((start..out.len(), false));
+            rest = &after[end + 2..];
+        } else {
+            let mut chars = rest.chars();
+            if let Some(c) = chars.next() {
+                out.push(c);
+                rest = chars.as_str();
+            }
+        }
+    }
+    (out, spans)
+}
+
 /// A tooltip: a short description with an optional key hint.
 pub struct Tooltip {
     text: SharedString,
@@ -268,8 +328,7 @@ pub struct Tooltip {
 impl Render for Tooltip {
     fn render(&mut self, _window: &mut Window, _cx: &mut gpui::Context<Self>) -> impl IntoElement {
         let theme = &self.theme;
-        // Tooltips are drawn in a separate layer from the card that owns
-        // them, so they do not inherit its font and must set their own.
+        // Tooltips render in a separate layer and do not inherit the owner's font.
         card(theme)
             .rounded(u(8.0))
             .px_2()
@@ -306,5 +365,17 @@ pub fn tooltip(
             fonts,
         })
         .into()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_prose_handles_code_bold_and_unmatched() {
+        let (plain, spans) = parse_prose("Use `CR3` for **page tables** and `unclosed");
+        assert_eq!(plain, "Use CR3 for page tables and `unclosed");
+        assert_eq!(spans, vec![(4..7, true), (12..23, false)]);
     }
 }

@@ -56,6 +56,7 @@ Also install the Vulkan driver for the GPU: `vulkan-radeon` or
 ```sh
 chainview [PATH]
 chainview --check [PATH]
+chainview --dump [PATH] > notes.md
 ```
 
 `PATH` is the `graph` directory, the data directory containing it, or a
@@ -87,6 +88,7 @@ letter. Words can be combined, and these forms narrow a search:
 | Form              | Matches                                          |
 |-------------------|--------------------------------------------------|
 | `in:sched`        | only propositions from chats whose title contains "sched"; `in:"two words"` for spaces; several `in:` terms widen |
+| `in:pinned`       | only pinned propositions                         |
 | `"round robin"`   | the exact phrase                                 |
 | `'word`           | the exact word                                   |
 | `^word` / `word$` | names or statements starting / ending with it   |
@@ -100,17 +102,25 @@ letter. Words can be combined, and these forms narrow a search:
 |--------------------------|-----------------------------------------------|
 | type anywhere            | search                                        |
 | `ctrl-k` / `ctrl-f`      | focus search; the next keystroke replaces it  |
-| `up` / `down`            | move through the list                         |
-| `left` / `right`         | collapse / expand a chat in the list          |
-| `enter`                  | open result or toggle chat; on the canvas, frame the selection |
-| `esc`                    | clear search, then leave it; on the canvas, hide the path, then deselect |
+| `ctrl-v`                 | paste into search (works from anywhere)       |
+| `ctrl-m` / `ctrl-e`      | toggle Chains view / side-by-side Compare view |
+| `up` / `down`            | move through the list or Chains view          |
+| `left` / `right`         | collapse / expand chat or chain; move caret while typing |
+| `enter`                  | open result or toggle group; on the canvas, frame the selection |
+| `shift-enter`            | frame the entire highlighted derivation       |
+| `j` / `k`, `[` / `]`     | scroll the detail card / switch detail tabs   |
+| `esc`                    | close shortcuts, clear search, hide path, or deselect |
 | `alt-left` / `alt-right` | back / forward                                |
 | `1`-`9`                  | jump to the numbered premise or conclusion, on the canvas |
 | `alt-1`-`alt-9`          | the same, from anywhere                       |
-| `ctrl-r`                 | find the path to another proposition; pick it from the list or canvas |
+| `ctrl-1`-`ctrl-9`        | jump to a pinned proposition, from anywhere   |
+| `ctrl-r`                 | find the path to another proposition (prefers directed) |
 | `ctrl-d`                 | pin or unpin the selected proposition         |
-| `ctrl-c`                 | copy the selected proposition as Markdown     |
-| `ctrl-shift-c`           | copy its derivation as a Markdown outline     |
+| `ctrl-h`                 | focus mode: hide unrelated nodes and edges    |
+| `ctrl-c`                 | copy the selected proposition                 |
+| `ctrl-shift-c`           | copy its derivation                           |
+| `ctrl-shift-m`           | toggle Markdown / plain-text clipboard copy   |
+| `f5`                     | reload from LearnHarness (also live-updates automatically) |
 | `backspace`              | back, on the canvas                           |
 | `ctrl-0`                 | fit the whole graph                           |
 | `ctrl-=` / `ctrl--`      | zoom in / out                                 |
@@ -118,14 +128,16 @@ letter. Words can be combined, and these forms narrow a search:
 | `ctrl-b`                 | toggle the sidebar                            |
 | `ctrl-g`                 | toggle chat regions                           |
 | `ctrl-t`                 | switch between Catppuccin Frappé and Latte    |
-| `?`                      | toggle the shortcut card, on the canvas       |
+| `?`                      | toggle the shortcut overlay                   |
 | arrows                   | pan, on the canvas                            |
 | drag, wheel              | pan, zoom                                     |
 | two-finger scroll        | pan                                           |
 | hover                    | preview a proposition's statement             |
 | click                    | select; on empty canvas, deselect             |
-| double-click             | select and frame                              |
-| drag sidebar edge        | resize the sidebar; double-click resets it    |
+| middle / alt-click node  | pin or unpin; middle-drag pans the canvas     |
+| right-click              | context menu (path, pin, copy, chains, filter) |
+| double-click             | select and frame node, or frame chat region   |
+| drag panel edges         | resize sidebar or detail card; double-click resets |
 
 ## Chats
 

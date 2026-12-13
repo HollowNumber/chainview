@@ -62,11 +62,19 @@ pub enum Icon {
     Route,
     /// A push pin, for pinned propositions.
     Pin,
+    /// Indented lines, for the chains view.
+    ListTree,
+    /// A funnel, for filtering search to a chat.
+    Filter,
+    /// An eye with a slash, for hiding unrelated nodes.
+    EyeOff,
+    /// Circular arrows, for reloading the graph.
+    Refresh,
 }
 
 impl Icon {
     /// Every icon, in declaration order.
-    pub const ALL: [Icon; 18] = [
+    pub const ALL: [Icon; 22] = [
         Icon::ChevronLeft,
         Icon::ChevronRight,
         Icon::ChevronDown,
@@ -85,6 +93,10 @@ impl Icon {
         Icon::Copy,
         Icon::Route,
         Icon::Pin,
+        Icon::ListTree,
+        Icon::Filter,
+        Icon::EyeOff,
+        Icon::Refresh,
     ];
 
     /// Returns the asset path gpui uses to look the icon up.
@@ -116,6 +128,10 @@ impl Icon {
             Icon::Copy => "icons/copy.svg",
             Icon::Route => "icons/route.svg",
             Icon::Pin => "icons/pin.svg",
+            Icon::ListTree => "icons/list-tree.svg",
+            Icon::Filter => "icons/filter.svg",
+            Icon::EyeOff => "icons/eye-off.svg",
+            Icon::Refresh => "icons/refresh.svg",
         }
     }
 
@@ -168,6 +184,18 @@ impl Icon {
             ),
             Icon::Keyboard => svg!(
                 r#"<rect x="2" y="5" width="20" height="14" rx="2"/><path d="M6 9h.01M10 9h.01M14 9h.01M18 9h.01M6 13h.01M18 13h.01M10 13h4M7 16h10"/>"#
+            ),
+            Icon::ListTree => svg!(
+                r#"<path d="M21 12h-8M21 6H8M21 18h-8M3 6v4c0 1.1.9 2 2 2h3M3 10v6c0 1.1.9 2 2 2h3"/>"#
+            ),
+            Icon::Filter => {
+                svg!(r#"<polygon points="22 3 2 3 10 12.46 10 19 14 21 14 12.46 22 3"/>"#)
+            }
+            Icon::EyeOff => svg!(
+                r#"<path d="M9.88 9.88a3 3 0 1 0 4.24 4.24M10.73 5.08A10.43 10.43 0 0 1 12 5c7 0 10 7 10 7a13.16 13.16 0 0 1-1.67 2.68M6.61 6.61A13.53 13.53 0 0 0 2 12s3 7 10 7a9.74 9.74 0 0 0 5.39-1.61M2 2l20 20"/>"#
+            ),
+            Icon::Refresh => svg!(
+                r#"<path d="M3 12a9 9 0 0 1 9-9 9.75 9.75 0 0 1 6.74 2.74L21 8"/><path d="M21 3v5h-5"/><path d="M21 12a9 9 0 0 1-9 9 9.75 9.75 0 0 1-6.74-2.74L3 16"/><path d="M8 16H3v5"/>"#
             ),
         }
     }

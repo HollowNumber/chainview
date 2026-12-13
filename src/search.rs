@@ -14,7 +14,7 @@
 use std::ops::Range;
 
 use nucleo_matcher::pattern::{CaseMatching, Normalization, Pattern};
-use nucleo_matcher::{Config, Matcher, Utf32String};
+use nucleo_matcher::{Config, Matcher, Utf32Str, Utf32String};
 
 use crate::data::Graph;
 
@@ -45,6 +45,8 @@ pub struct SearchIndex {
     alphabetical: Vec<usize>,
     matcher: Matcher,
     indices: Vec<u32>,
+    scored: Vec<(u32, usize, bool)>,
+    alias_buf: Vec<char>,
 }
 
 /// Maximum number of hits returned for a non-empty query.
@@ -66,19 +68,20 @@ impl SearchIndex {
             .iter()
             .map(|n| Utf32String::from(n.statement.as_str()))
             .collect();
+        let mut scratch = String::new();
         let full = graph
             .nodes
             .iter()
             .map(|n| {
-                let mut s = String::with_capacity(n.name.len() + n.statement.len() + 64);
-                s.push_str(&n.name);
-                s.push_str(" | ");
-                s.push_str(&n.statement);
+                scratch.clear();
+                scratch.push_str(&n.name);
+                scratch.push_str(" | ");
+                scratch.push_str(&n.statement);
                 for alias in &n.aliases {
-                    s.push_str(" | ");
-                    s.push_str(alias);
+                    scratch.push_str(" | ");
+                    scratch.push_str(alias);
                 }
-                Utf32String::from(s.as_str())
+                Utf32String::from(scratch.as_str())
             })
             .collect();
         let mut alphabetical: Vec<usize> = (0..graph.nodes.len()).collect();
@@ -90,6 +93,8 @@ impl SearchIndex {
             alphabetical,
             matcher: Matcher::new(Config::DEFAULT),
             indices: Vec::new(),
+            scored: Vec::new(),
+            alias_buf: Vec::new(),
         }
     }
 
@@ -143,15 +148,46 @@ impl SearchIndex {
     /// # Ok::<(), anyhow::Error>(())
     /// ```
     pub fn query(&mut self, graph: &Graph, query: &str) -> Vec<Hit> {
+        self.query_filtered(graph, query, &[], &[], false)
+    }
+
+    /// Like [`SearchIndex::query`], also honoring `in:pinned` against `pins`
+    /// and any explicit chat or pinned chip filters.
+    pub fn query_filtered(
+        &mut self,
+        graph: &Graph,
+        query: &str,
+        pins: &[usize],
+        scoped_chats: &[usize],
+        scoped_pinned: bool,
+    ) -> Vec<Hit> {
         let parsed = parse_query(query);
-        let allowed = |ix: usize| {
-            parsed.chats.is_empty()
-                || graph.nodes[ix].chats.iter().any(|&c| {
-                    let title = graph.chats[c].display_title().to_lowercase();
+        let pinned_only = parsed.pinned_only || scoped_pinned;
+        let has_chat_filter = !parsed.chats.is_empty() || !scoped_chats.is_empty();
+        let chat_allowed: Option<Vec<bool>> = has_chat_filter.then(|| {
+            graph
+                .chats
+                .iter()
+                .enumerate()
+                .map(|(ix, chat)| {
+                    if scoped_chats.contains(&ix) {
+                        return true;
+                    }
+                    if parsed.chats.is_empty() {
+                        return false;
+                    }
+                    let title = chat.display_title().to_lowercase();
                     parsed.chats.iter().any(|f| title.contains(f.as_str()))
                 })
+                .collect()
+        });
+        let allowed = |ix: usize| {
+            (!pinned_only || pins.contains(&ix))
+                && chat_allowed
+                    .as_ref()
+                    .is_none_or(|ok| graph.nodes[ix].chats.iter().any(|&c| ok[c]))
         };
-        if parsed.pattern.trim().is_empty() {
+        if parsed.pattern.is_empty() {
             return self
                 .alphabetical
                 .iter()
@@ -167,7 +203,7 @@ impl SearchIndex {
         }
 
         let pattern = Pattern::parse(&parsed.pattern, CaseMatching::Smart, Normalization::Smart);
-        let mut scored: Vec<(u32, usize)> = Vec::new();
+        self.scored.clear();
         for ix in 0..self.names.len() {
             if !allowed(ix) {
                 continue;
@@ -177,26 +213,33 @@ impl SearchIndex {
                 .map(|s| s.saturating_mul(3) / 2);
             let full = pattern.score(self.full[ix].slice(..), &mut self.matcher);
             if let Some(score) = name.max(full) {
-                scored.push((score, ix));
+                self.scored.push((score, ix, name.is_some()));
             }
         }
-        scored.sort_unstable_by(|a, b| {
+        let cmp = |a: &(u32, usize, bool), b: &(u32, usize, bool)| {
             b.0.cmp(&a.0).then_with(|| {
                 graph.nodes[a.1]
                     .name
                     .len()
                     .cmp(&graph.nodes[b.1].name.len())
             })
-        });
-        scored.truncate(MAX_HITS);
+        };
+        if self.scored.len() > MAX_HITS {
+            self.scored.select_nth_unstable_by(MAX_HITS, cmp);
+            self.scored.truncate(MAX_HITS);
+        }
+        self.scored.sort_unstable_by(cmp);
 
-        scored
-            .into_iter()
-            .map(|(_, node)| {
+        let (m, ix, alias_buf) = (&mut self.matcher, &mut self.indices, &mut self.alias_buf);
+        self.scored
+            .iter()
+            .map(|&(_, node, name_matched)| {
                 let n = &graph.nodes[node];
-                let (m, ix) = (&mut self.matcher, &mut self.indices);
-                let name_ranges =
-                    match_ranges(&pattern, self.names[node].slice(..), &n.name, m, ix);
+                let name_ranges = if name_matched {
+                    match_ranges(&pattern, self.names[node].slice(..), &n.name, m, ix)
+                } else {
+                    Vec::new()
+                };
                 let statement_ranges = match_ranges(
                     &pattern,
                     self.statements[node].slice(..),
@@ -204,13 +247,12 @@ impl SearchIndex {
                     m,
                     ix,
                 );
-                // Phrasings are only searched for display when nothing else
-                // explains the hit, which keeps this to the rare case where
-                // a synonym is what the user typed.
+                // Only scan aliases when neither name nor statement explains the hit.
                 let alias = if name_ranges.is_empty() && statement_ranges.is_empty() {
                     n.aliases.iter().enumerate().find_map(|(i, a)| {
-                        let haystack = Utf32String::from(a.as_str());
-                        let r = match_ranges(&pattern, haystack.slice(..), a, m, ix);
+                        alias_buf.clear();
+                        let haystack = Utf32Str::new(a, alias_buf);
+                        let r = match_ranges(&pattern, haystack, a, m, ix);
                         (!r.is_empty()).then_some((i, r))
                     })
                 } else {
@@ -234,6 +276,8 @@ pub struct Query {
     pub pattern: String,
     /// Chat filters from `in:` terms, lowercased.
     pub chats: Vec<String>,
+    /// Whether `in:pinned` restricts matches to pinned propositions.
+    pub pinned_only: bool,
 }
 
 /// Splits a search box query into the text to match and chat filters.
@@ -271,7 +315,6 @@ pub fn parse_query(raw: &str) -> Query {
         if chars.peek().is_none() {
             break;
         }
-        // Read one term, keeping track of whether any of it was quoted.
         let mut prefix = String::new();
         let mut quoted: Option<String> = None;
         while let Some(&c) = chars.peek() {
@@ -280,35 +323,50 @@ pub fn parse_query(raw: &str) -> Query {
             }
             chars.next();
             if c == '"' {
-                let mut phrase = String::new();
+                let buf = quoted.get_or_insert_default();
                 for c in chars.by_ref() {
                     if c == '"' {
                         break;
                     }
-                    phrase.push(c);
+                    buf.push(c);
                 }
-                quoted.get_or_insert_default().push_str(&phrase);
-            } else if quoted.is_some() {
+            } else if let Some(buf) = &mut quoted {
                 // Text right after a closing quote belongs to the phrase.
-                quoted.get_or_insert_default().push(c);
+                buf.push(c);
             } else {
                 prefix.push(c);
             }
         }
         if let Some(chat) = prefix.strip_prefix("in:") {
-            let chat = format!("{chat}{}", quoted.unwrap_or_default());
-            if !chat.trim().is_empty() {
-                query.chats.push(chat.trim().to_lowercase());
+            let mut chat = chat.to_string();
+            if let Some(q) = quoted {
+                chat.push_str(&q);
+            }
+            let trimmed = chat.trim();
+            if trimmed.eq_ignore_ascii_case("pinned") || trimmed.eq_ignore_ascii_case("@pinned") {
+                query.pinned_only = true;
+            } else if !trimmed.is_empty() {
+                query.chats.push(trimmed.to_lowercase());
             }
             continue;
         }
         match quoted {
-            Some(phrase) if !phrase.trim().is_empty() => {
-                let escaped = phrase.split_whitespace().collect::<Vec<_>>().join("\\ ");
-                let negate = if prefix == "!" { "!" } else { "" };
-                parts.push(format!("{negate}'{escaped}"));
+            Some(phrase) => {
+                let mut words = phrase.split_whitespace();
+                if let Some(first) = words.next() {
+                    let mut term = String::with_capacity(phrase.len() + 2);
+                    if prefix == "!" {
+                        term.push('!');
+                    }
+                    term.push('\'');
+                    term.push_str(first);
+                    for word in words {
+                        term.push_str("\\ ");
+                        term.push_str(word);
+                    }
+                    parts.push(term);
+                }
             }
-            Some(_) => {}
             None => parts.push(prefix),
         }
     }
@@ -316,12 +374,9 @@ pub fn parse_query(raw: &str) -> Query {
     query
 }
 
-/// Returns the byte ranges of `text` where `pattern` matches its prepared
-/// form `haystack`, or an empty vector if it does not match. `indices` is
-/// scratch space, cleared first.
 fn match_ranges(
     pattern: &Pattern,
-    haystack: nucleo_matcher::Utf32Str<'_>,
+    haystack: Utf32Str<'_>,
     text: &str,
     matcher: &mut Matcher,
     indices: &mut Vec<u32>,
@@ -361,16 +416,18 @@ pub fn snippet(text: &str, ranges: &[Range<usize>], lead: usize) -> (String, Vec
     let Some(first) = ranges.first() else {
         return (text.to_string(), Vec::new());
     };
-    let chars_before = text[..first.start].chars().count();
-    if chars_before <= lead {
+    let back = if lead == 0 {
+        first.start
+    } else {
+        match text[..first.start].char_indices().rev().nth(lead - 1) {
+            Some((i, _)) if i > 0 => i,
+            _ => return (text.to_string(), ranges.to_vec()),
+        }
+    };
+    if back == 0 {
         return (text.to_string(), ranges.to_vec());
     }
-    // Back up `lead` characters from the match, then forward to the next
-    // word start, so the preview does not open mid-word.
-    let back = text[..first.start]
-        .char_indices()
-        .nth(chars_before - lead)
-        .map_or(0, |(i, _)| i);
+    // Advance to the next word boundary so the preview does not open mid-word.
     let cut = text[back..first.start]
         .find(char::is_whitespace)
         .map_or(back, |i| back + i + 1);
@@ -387,25 +444,32 @@ pub fn snippet(text: &str, ranges: &[Range<usize>], lead: usize) -> (String, Vec
     )
 }
 
-/// Converts the char indices nucleo reports for a match into byte ranges of
-/// `text`, merging adjacent characters into one range.
-///
-/// Sorts `indices` in place. Indices past the end of `text` are ignored.
-fn char_indices_to_ranges(text: &str, indices: &mut [u32]) -> Vec<Range<usize>> {
+fn char_indices_to_ranges(text: &str, indices: &mut Vec<u32>) -> Vec<Range<usize>> {
     indices.sort_unstable();
-    let offsets: Vec<(usize, usize)> = text
-        .char_indices()
-        .map(|(start, c)| (start, start + c.len_utf8()))
-        .collect();
+    indices.dedup();
     let mut ranges: Vec<Range<usize>> = Vec::new();
-    for &ci in indices.iter() {
-        let Some(&(start, end)) = offsets.get(ci as usize) else {
-            continue;
-        };
-        match ranges.last_mut() {
-            Some(last) if last.end == start => last.end = end,
-            _ => ranges.push(start..end),
+    let mut push = |start: usize, end: usize| match ranges.last_mut() {
+        Some(last) if last.end == start => last.end = end,
+        _ => ranges.push(start..end),
+    };
+    if text.is_ascii() {
+        let len = text.len();
+        for &ci in indices.iter() {
+            let start = ci as usize;
+            if start >= len {
+                break;
+            }
+            push(start, start + 1);
         }
+        return ranges;
+    }
+    let mut chars = text.char_indices().enumerate();
+    for &ci in indices.iter() {
+        let target = ci as usize;
+        let Some((_, (start, c))) = chars.find(|&(i, _)| i == target) else {
+            break;
+        };
+        push(start, start + c.len_utf8());
     }
     ranges
 }
@@ -442,5 +506,14 @@ mod tests {
         assert_eq!(char_indices_to_ranges("\u{e6}bc", &mut idx), vec![0..4]);
         let mut idx = vec![0, 2];
         assert_eq!(char_indices_to_ranges("abc", &mut idx), vec![0..1, 2..3]);
+    }
+
+    #[test]
+    fn parses_pinned_filter() {
+        let q = parse_query("in:pinned kernel");
+        assert!(q.pinned_only);
+        assert!(q.chats.is_empty());
+        assert_eq!(q.pattern, "kernel");
+        assert!(parse_query("in:@pinned").pinned_only);
     }
 }

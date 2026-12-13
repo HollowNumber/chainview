@@ -23,7 +23,7 @@
 //! refers to other items by index into its vectors, so the viewer can keep
 //! plain `usize` handles instead of string ids.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs;
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
@@ -31,6 +31,7 @@ use std::time::SystemTime;
 
 use anyhow::{Context as _, Result, bail};
 use serde::Deserialize;
+use serde::de::{DeserializeSeed, Deserializer, IgnoredAny, MapAccess, Visitor};
 
 #[derive(Deserialize)]
 struct NodeLine {
@@ -68,13 +69,78 @@ struct RawPos {
     y: f64,
 }
 
-/// The fields of a chat file that the viewer uses. Serde skips the rest,
-/// including the message history that makes up nearly all of the file.
-#[derive(Deserialize)]
-struct ChatFile {
+#[derive(Default)]
+struct ChatHeader {
     title: Option<String>,
-    #[serde(rename = "createdAt")]
     created_at: Option<String>,
+    saw_title: bool,
+    saw_created_at: bool,
+}
+
+enum ChatKey {
+    Title,
+    CreatedAt,
+    Ignore,
+}
+
+impl<'de> Deserialize<'de> for ChatKey {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> std::result::Result<Self, D::Error> {
+        struct KeyVisitor;
+        impl Visitor<'_> for KeyVisitor {
+            type Value = ChatKey;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a chat field name")
+            }
+            fn visit_str<E>(self, v: &str) -> std::result::Result<ChatKey, E> {
+                Ok(match v {
+                    "title" => ChatKey::Title,
+                    "createdAt" => ChatKey::CreatedAt,
+                    _ => ChatKey::Ignore,
+                })
+            }
+        }
+        deserializer.deserialize_identifier(KeyVisitor)
+    }
+}
+
+impl<'de> DeserializeSeed<'de> for &mut ChatHeader {
+    type Value = ();
+
+    fn deserialize<D: Deserializer<'de>>(
+        self,
+        deserializer: D,
+    ) -> std::result::Result<(), D::Error> {
+        struct HeaderVisitor<'a>(&'a mut ChatHeader);
+        impl<'de> Visitor<'de> for HeaderVisitor<'_> {
+            type Value = ();
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a chat JSON object")
+            }
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> std::result::Result<(), A::Error> {
+                while let Some(key) = map.next_key::<ChatKey>()? {
+                    match key {
+                        ChatKey::Title => {
+                            self.0.title = map.next_value()?;
+                            self.0.saw_title = true;
+                        }
+                        ChatKey::CreatedAt => {
+                            self.0.created_at = map.next_value()?;
+                            self.0.saw_created_at = true;
+                        }
+                        ChatKey::Ignore => {
+                            map.next_value::<IgnoredAny>()?;
+                        }
+                    }
+                    // Stop before reading the trailing message history once both fields are seen.
+                    if self.0.saw_title && self.0.saw_created_at {
+                        return Ok(());
+                    }
+                }
+                Ok(())
+            }
+        }
+        deserializer.deserialize_map(HeaderVisitor(self))
+    }
 }
 
 /// A proposition in the graph.
@@ -179,6 +245,52 @@ const NODES_FILE: &str = "nodes.jsonl";
 const CHAINS_FILE: &str = "chains.jsonl";
 const POSITIONS_FILE: &str = "positions.json";
 
+/// Lightweight snapshot of the ledger and chat files' metadata for change detection.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GraphFingerprint {
+    ledgers: [(Option<SystemTime>, u64); 3],
+    chats_count: usize,
+    chats_bytes: u64,
+    chats_latest: Option<SystemTime>,
+}
+
+/// Inspects metadata of the ledger and chat files in `dir` without reading them.
+pub fn fingerprint(dir: &Path) -> GraphFingerprint {
+    let stat = |name: &str| {
+        fs::metadata(dir.join(name))
+            .map(|m| (m.modified().ok(), m.len()))
+            .unwrap_or((None, 0))
+    };
+    let ledgers = [stat(NODES_FILE), stat(CHAINS_FILE), stat(POSITIONS_FILE)];
+    let mut chats_count = 0usize;
+    let mut chats_bytes = 0u64;
+    let mut chats_latest: Option<SystemTime> = None;
+    for cdir in chat_dirs(dir) {
+        let Ok(entries) = fs::read_dir(cdir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let Ok(meta) = entry.metadata() else {
+                continue;
+            };
+            if !meta.is_file() {
+                continue;
+            }
+            chats_count += 1;
+            chats_bytes = chats_bytes.wrapping_add(meta.len());
+            if let Ok(m) = meta.modified() {
+                chats_latest = Some(chats_latest.map_or(m, |cur| cur.max(m)));
+            }
+        }
+    }
+    GraphFingerprint {
+        ledgers,
+        chats_count,
+        chats_bytes,
+        chats_latest,
+    }
+}
+
 /// Returns the directories that may hold the ledgers, in the order they are
 /// tried.
 ///
@@ -260,27 +372,31 @@ pub fn resolve_dir(arg: Option<&Path>) -> Result<PathBuf> {
     bail!("no {NODES_FILE} found; tried:\n{tried}")
 }
 
-/// Strips whitespace, quotes, colons and periods from both ends of a
-/// model-written label, the same cleanup LearnHarness applies to node names.
+// Matches LearnHarness's label cleanup.
 fn clean_label(s: &str) -> String {
     let debris = |c: char| c.is_whitespace() || matches!(c, ':' | '.' | '"' | '\'' | '`');
     s.trim_matches(debris).to_string()
 }
 
-/// Calls `f` with every line of the JSONL file at `path` that parses as `T`.
-///
-/// Malformed lines are skipped rather than reported, as LearnHarness does: a
-/// ledger may end in a half-written line if the app was killed mid-append. A
-/// missing file is treated as empty.
+// Skips malformed lines (e.g. a half-written tail) and treats a missing file as empty.
 fn read_jsonl<T: for<'de> Deserialize<'de>>(path: &Path, mut f: impl FnMut(T)) -> Result<()> {
     let file = match fs::File::open(path) {
         Ok(file) => file,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
         Err(e) => return Err(e).with_context(|| format!("opening {}", path.display())),
     };
-    for line in BufReader::new(file).lines() {
-        let line = line.with_context(|| format!("reading {}", path.display()))?;
-        let line = line.trim();
+    let mut reader = BufReader::new(file);
+    let mut buf = String::new();
+    loop {
+        buf.clear();
+        if reader
+            .read_line(&mut buf)
+            .with_context(|| format!("reading {}", path.display()))?
+            == 0
+        {
+            break;
+        }
+        let line = buf.trim();
         if line.is_empty() {
             continue;
         }
@@ -291,9 +407,7 @@ fn read_jsonl<T: for<'de> Deserialize<'de>>(path: &Path, mut f: impl FnMut(T)) -
     Ok(())
 }
 
-/// Returns a deterministic pseudo-random offset in `[-1, 1]^2` derived from
-/// `key`, used to spread out nodes placed by the fallback layout so they do
-/// not land exactly on top of each other.
+// Deterministic offset in [-1, 1]^2 so fallback-placed nodes do not stack.
 fn jitter(key: &str) -> [f32; 2] {
     // 64-bit FNV-1a: stable across runs and platforms, unlike `DefaultHasher`.
     let mut h: u64 = 0xcbf2_9ce4_8422_2325;
@@ -306,10 +420,7 @@ fn jitter(key: &str) -> [f32; 2] {
     [a * 2.0 - 1.0, b * 2.0 - 1.0]
 }
 
-/// Returns whether `id` is safe to use as a file name in the chats directory.
-///
-/// Chat ids come from the ledger, so a crafted id such as `../../etc/passwd`
-/// must not be able to point the title lookup outside that directory.
+// Guards chat file lookups against path traversal from untrusted ledger ids.
 fn is_plain_id(id: &str) -> bool {
     !id.is_empty()
         && id
@@ -317,7 +428,6 @@ fn is_plain_id(id: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
 }
 
-/// Returns the directories that may hold chat files for the graph in `dir`.
 fn chat_dirs(dir: &Path) -> Vec<PathBuf> {
     let mut out = Vec::new();
     if let Some(parent) = dir.parent() {
@@ -328,22 +438,25 @@ fn chat_dirs(dir: &Path) -> Vec<PathBuf> {
     out
 }
 
-/// Reads the title and creation time of `chat` from the first of `dirs` that
-/// has a readable file for it. Leaves both `None` if there is none.
 fn read_chat_header(chat: &mut Chat, dirs: &[PathBuf]) {
     if !is_plain_id(&chat.id) {
         return;
     }
     for dir in dirs {
-        let Ok(raw) = fs::read(dir.join(format!("{}.json", chat.id))) else {
+        let Ok(file) = fs::File::open(dir.join(format!("{}.json", chat.id))) else {
             continue;
         };
-        if let Ok(file) = serde_json::from_slice::<ChatFile>(&raw) {
-            chat.title = file
+        let mut header = ChatHeader::default();
+        let mut de = serde_json::Deserializer::from_reader(BufReader::new(file));
+        // Early exit leaves the rest of the object unread, which makes `deserialize_map`
+        // return a trailing-token error even though both target fields were parsed.
+        let ok = header.deserialize(&mut de).is_ok() || (header.saw_title && header.saw_created_at);
+        if ok {
+            chat.title = header
                 .title
                 .map(|t| t.trim().to_string())
                 .filter(|t| !t.is_empty());
-            chat.created_at = file.created_at;
+            chat.created_at = header.created_at;
         }
         return;
     }
@@ -357,10 +470,6 @@ impl Graph {
     /// [`Graph::unplaced`]). A missing `chains.jsonl`, `positions.json` or
     /// chat file is not an error; the graph is simply missing that
     /// information. Malformed ledger lines are skipped.
-    ///
-    /// This reads every ledger in full and parses every referenced chat file,
-    /// which for a large chat means parsing its whole message history to
-    /// reach the title.
     ///
     /// # Errors
     ///
@@ -487,9 +596,8 @@ impl Graph {
             }
         }
 
-        let positions: HashMap<String, RawPos> = match fs::read_to_string(dir.join(POSITIONS_FILE))
-        {
-            Ok(raw) => serde_json::from_str::<PositionsFile>(&raw)
+        let positions: HashMap<String, RawPos> = match fs::read(dir.join(POSITIONS_FILE)) {
+            Ok(raw) => serde_json::from_slice::<PositionsFile>(&raw)
                 .map(|f| f.positions)
                 .unwrap_or_default(),
             Err(_) => HashMap::new(),
@@ -675,10 +783,55 @@ impl Graph {
     /// # Ok::<(), anyhow::Error>(())
     /// ```
     pub fn shortest_path(&self, from: usize, to: usize) -> Option<Vec<PathStep>> {
+        self.bfs_path(from, to, false)
+    }
+
+    /// Returns the shortest directed chain of reasoning from `from` to `to`,
+    /// following chains strictly forward from premise to conclusion.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `from` or `to` is not a valid index into [`Graph::nodes`].
+    pub fn shortest_directed_path(&self, from: usize, to: usize) -> Option<Vec<PathStep>> {
+        self.bfs_path(from, to, true)
+    }
+
+    /// Returns the shortest causal (single-direction) chain between `from` and
+    /// `to`, checking `from -> to` first and `to -> from` second.
+    ///
+    /// Returns `(steps, forward)` where `forward` is `true` when `from` leads
+    /// to `to` and `false` when `to` leads to `from` (in which case every step
+    /// has `supports == false`).
+    ///
+    /// # Panics
+    ///
+    /// Panics if `from` or `to` is not a valid index into [`Graph::nodes`].
+    pub fn shortest_causal_path(&self, from: usize, to: usize) -> Option<(Vec<PathStep>, bool)> {
+        if let Some(steps) = self.shortest_directed_path(from, to) {
+            return Some((steps, true));
+        }
+        let rev = self.shortest_directed_path(to, from)?;
+        // Invert `to -> ... -> from` into `from <- ... <- to`.
+        let mut steps = Vec::with_capacity(rev.len());
+        let mut prev = to;
+        for step in rev {
+            steps.push(PathStep {
+                node: prev,
+                chain: step.chain,
+                supports: false,
+            });
+            prev = step.node;
+        }
+        steps.reverse();
+        Some((steps, false))
+    }
+
+    fn bfs_path(&self, from: usize, to: usize, directed_only: bool) -> Option<Vec<PathStep>> {
+        if from == to {
+            return Some(Vec::new());
+        }
         let mut came_from: Vec<Option<(usize, PathStep)>> = vec![None; self.nodes.len()];
-        let mut visited = vec![false; self.nodes.len()];
-        visited[from] = true;
-        let mut queue = std::collections::VecDeque::from([from]);
+        let mut queue = VecDeque::from([from]);
         while let Some(u) = queue.pop_front() {
             if u == to {
                 break;
@@ -689,24 +842,23 @@ impl Graph {
                 chain: c,
                 supports: true,
             });
-            let backward = node.concluded_by.iter().flat_map(|&c| {
-                self.chains[c].premises.iter().map(move |&p| PathStep {
-                    node: p,
-                    chain: c,
-                    supports: false,
+            let backward = (!directed_only).then(|| {
+                node.concluded_by.iter().flat_map(|&c| {
+                    self.chains[c].premises.iter().map(move |&p| PathStep {
+                        node: p,
+                        chain: c,
+                        supports: false,
+                    })
                 })
             });
-            for step in forward.chain(backward) {
-                if !visited[step.node] {
-                    visited[step.node] = true;
+            for step in forward.chain(backward.into_iter().flatten()) {
+                if step.node != from && came_from[step.node].is_none() {
                     came_from[step.node] = Some((u, step));
                     queue.push_back(step.node);
                 }
             }
         }
-        if !visited[to] {
-            return None;
-        }
+        came_from[to]?;
         let mut steps = Vec::new();
         let mut at = to;
         while let Some((prev, step)) = came_from[at] {
@@ -732,33 +884,15 @@ pub struct PathStep {
     pub supports: bool,
 }
 
-/// Positions the nodes not marked in `placed` and returns how many there
-/// were. On return, every entry of `placed` is `true`.
-///
-/// Placement runs in passes: each pass puts every unplaced node that has a
-/// placed neighbor at the centroid of those neighbors, plus a small jitter.
-/// Passes repeat until one places nothing, so a chain of unplaced nodes
-/// hanging off the layout is filled in from the placed end. Whatever is still
-/// unplaced after that has no path to a placed node, and is laid out on a
-/// grid below the existing layout.
+// Places unplaced nodes iteratively at the centroid of placed neighbors, then
+// lays out disconnected components on a grid below the existing layout.
 fn place_missing(nodes: &mut [Node], chains: &[Chain], placed: &mut [bool]) -> usize {
     let missing = placed.iter().filter(|p| !**p).count();
     if missing == 0 {
         return 0;
     }
 
-    let mut adjacency: Vec<Vec<usize>> = vec![Vec::new(); nodes.len()];
-    for chain in chains {
-        for &p in &chain.premises {
-            adjacency[p].push(chain.conclusion);
-            adjacency[chain.conclusion].push(p);
-        }
-    }
-
-    // The typical distance between placed nodes, estimated as the side of
-    // the square each one would get if they shared the bounding box evenly.
-    // Jitter and grid spacing scale with it so fallback placements look like
-    // they belong to the same layout.
+    // Scale jitter and grid spacing to the typical distance between placed nodes.
     let spacing = {
         let mut min = [f32::INFINITY; 2];
         let mut max = [f32::NEG_INFINITY; 2];
@@ -788,7 +922,12 @@ fn place_missing(nodes: &mut [Node], chains: &[Chain], placed: &mut [bool]) -> u
             }
             let mut sum = [0.0f32; 2];
             let mut count = 0.0f32;
-            for &n in &adjacency[ix] {
+            let neighbors = nodes[ix]
+                .concluded_by
+                .iter()
+                .flat_map(|&c| chains[c].premises.iter().copied())
+                .chain(nodes[ix].premise_of.iter().map(|&c| chains[c].conclusion));
+            for n in neighbors {
                 if placed[n] {
                     sum[0] += nodes[n].pos[0];
                     sum[1] += nodes[n].pos[1];
@@ -958,5 +1097,59 @@ mod tests {
         assert!(!is_plain_id("../x"));
         assert!(!is_plain_id("a/b"));
         assert!(!is_plain_id(""));
+    }
+
+    #[test]
+    fn directed_path_follows_premises_forward_only() {
+        let dir = temp_dir("directed");
+        write(
+            &dir,
+            NODES_FILE,
+            concat!(
+                r#"{"id":"n_a","name":"A","statement":"a"}"#,
+                "\n",
+                r#"{"id":"n_b","name":"B","statement":"b"}"#,
+                "\n",
+                r#"{"id":"n_c","name":"C","statement":"c"}"#,
+                "\n",
+            ),
+        );
+        write(
+            &dir,
+            CHAINS_FILE,
+            concat!(
+                r#"{"id":"arg_1","premises":["n_a"],"conclusion":"n_b"}"#,
+                "\n",
+                r#"{"id":"arg_2","premises":["n_b"],"conclusion":"n_c"}"#,
+                "\n",
+            ),
+        );
+        let g = Graph::load(&dir).unwrap();
+        let fp1 = fingerprint(&dir);
+        assert_eq!(g.shortest_directed_path(0, 2).unwrap().len(), 2);
+        assert_eq!(g.shortest_directed_path(2, 0), None);
+        assert_eq!(g.shortest_path(2, 0).unwrap().len(), 2);
+
+        let (fwd, is_fwd) = g.shortest_causal_path(0, 2).unwrap();
+        assert!(is_fwd);
+        assert_eq!(
+            fwd.iter().map(|s| (s.node, s.supports)).collect::<Vec<_>>(),
+            [(1, true), (2, true)]
+        );
+
+        let (rev, is_fwd) = g.shortest_causal_path(2, 0).unwrap();
+        assert!(!is_fwd);
+        assert_eq!(
+            rev.iter().map(|s| (s.node, s.supports)).collect::<Vec<_>>(),
+            [(1, false), (0, false)]
+        );
+
+        write(
+            &dir,
+            NODES_FILE,
+            r#"{"id":"n_a","name":"A","statement":"a updated"}"#,
+        );
+        assert_ne!(fp1, fingerprint(&dir));
+        fs::remove_dir_all(&dir).unwrap();
     }
 }

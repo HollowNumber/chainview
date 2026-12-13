@@ -9,27 +9,27 @@ use std::time::SystemTime;
 
 use gpui::prelude::*;
 use gpui::{
-    AnyElement, ClickEvent, Context, DispatchPhase, Div, FontWeight, HighlightStyle, MouseButton,
-    MouseDownEvent, MouseMoveEvent, MouseUpEvent, NavigationDirection, SharedString, Stateful,
-    StyledText, Window, canvas, div, list, px,
+    AnyElement, ClickEvent, Context, DispatchPhase, Div, FontWeight, HighlightStyle, Hsla,
+    MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, NavigationDirection, SharedString,
+    Stateful, StyledText, Window, canvas, div, list, px,
 };
 
 use super::{
-    CAMERA_ANIMATION, DETAIL_WIDTH, ListRow, MAX_TRACE_DEPTH, SIDEBAR_WIDTH, TOOLBAR_HEIGHT,
-    TreeRow, Viewer, format_age,
+    ActivePath, CAMERA_ANIMATION, ContextMenuTarget, DETAIL_WIDTH, DetailTab, ListRow,
+    MAX_TRACE_DEPTH, ResizeTarget, SIDEBAR_WIDTH, TOOLBAR_HEIGHT, TreeRow, Viewer,
+    clamp_char_boundary, format_age,
 };
 use crate::assets::Icon;
 use crate::graph_view::{self, Camera, Scene};
 use crate::search::{Hit, snippet};
+use crate::state::ViewMode;
 use crate::theme::{Theme, region_hue, with_alpha};
 use crate::ui::{
     self, GAP, TEXT_BASE, TEXT_SM, TEXT_XL, TEXT_XS, badge, card, divider, dot, icon, icon_button,
     kbd, label, tooltip, u,
 };
 
-/// Phrasings listed in the detail card before the rest are summarized.
 const ALIASES_SHOWN: usize = 4;
-/// Indentation per level of the derivation tree.
 const TREE_INDENT: f32 = 14.0;
 
 impl Viewer {
@@ -61,30 +61,35 @@ impl Viewer {
         let hovered = self.hovered;
         let theme = self.theme;
         let bounds_cell = self.canvas_bounds.clone();
-        let dragging = self.drag.is_some();
-        let resizing = self.resizing;
+        let drag_button = self.drag.as_ref().map(|d| d.button);
+        let resizing = self.resizing.is_some();
+        let focus_mode = self.focus_mode;
+        let paint_graph = self.view_mode == ViewMode::Canvas;
         let text_scale = self.ui_scale;
         let view = cx.entity().downgrade();
         let painter = canvas(
             move |bounds, _window, _cx| bounds_cell.set(Some(bounds)),
             move |bounds, (), window, cx| {
-                let scene = Scene {
-                    graph: &graph,
-                    camera,
-                    highlight: &highlight,
-                    hovered,
-                    regions: regions.as_deref(),
-                    theme: &theme,
-                    text_scale,
-                };
-                graph_view::paint(bounds, &scene, window, cx);
+                if paint_graph {
+                    let scene = Scene {
+                        graph: &graph,
+                        camera,
+                        highlight: &highlight,
+                        hovered,
+                        regions: regions.as_deref(),
+                        theme: &theme,
+                        text_scale,
+                        focus_mode,
+                    };
+                    graph_view::paint(bounds, &scene, window, cx);
+                }
                 if resizing {
                     let move_view = view.clone();
                     window.on_mouse_event(move |e: &MouseMoveEvent, phase, window, cx| {
                         if phase == DispatchPhase::Capture {
                             let _ = move_view.update(cx, |this, cx| {
                                 if e.pressed_button == Some(MouseButton::Left) {
-                                    this.resize_sidebar(e.position.x, window, cx);
+                                    this.resize_panel(e.position.x, window, cx);
                                 } else {
                                     this.end_resize(cx);
                                 }
@@ -98,9 +103,8 @@ impl Viewer {
                         }
                     });
                 }
-                if dragging {
-                    // Capture phase, so no element can stop the event before
-                    // it gets here.
+                if let Some(btn) = drag_button {
+                    // Capture phase so panels cannot swallow move/up events mid-drag.
                     let move_view = view.clone();
                     window.on_mouse_event(move |e: &MouseMoveEvent, phase, _window, cx| {
                         if phase == DispatchPhase::Capture {
@@ -111,7 +115,7 @@ impl Viewer {
                     });
                     let up_view = view.clone();
                     window.on_mouse_event(move |e: &MouseUpEvent, phase, _window, cx| {
-                        if phase == DispatchPhase::Capture && e.button == MouseButton::Left {
+                        if phase == DispatchPhase::Capture && e.button == btn {
                             let _ = up_view.update(cx, |this, cx| this.drag_end(e.position, cx));
                         }
                     });
@@ -136,6 +140,8 @@ impl Viewer {
             .bg(self.theme.canvas)
             .cursor(cursor)
             .on_mouse_down(MouseButton::Left, cx.listener(Self::canvas_mouse_down))
+            .on_mouse_down(MouseButton::Middle, cx.listener(Self::canvas_mouse_down))
+            .on_mouse_down(MouseButton::Right, cx.listener(Self::canvas_right_click))
             .on_mouse_move(cx.listener(Self::canvas_mouse_move))
             .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
                 // The pointer moved onto a panel or out of the window: no
@@ -221,12 +227,14 @@ impl Viewer {
                 1 => "1 match".to_string(),
                 n => format!("{n} matches"),
             };
-            let filters = crate::search::parse_query(&self.query).chats;
-            let scope = if filters.is_empty() {
-                String::new()
-            } else {
-                format!(" in chats matching {}", filters.join(" or "))
-            };
+            let mut scope = String::new();
+            if self.query_pinned_only {
+                scope.push_str(" in pinned");
+            }
+            if !self.query_chats.is_empty() {
+                scope.push_str(" in chats matching ");
+                scope.push_str(&self.query_chats.join(" or "));
+            }
             Some(format!("{what}{scope} \u{b7} {ms:.1} ms"))
         } else {
             let chats = self.graph.chats.len();
@@ -245,9 +253,8 @@ impl Viewer {
         .size_full();
 
         let accent = theme.accent;
-        let resizing = self.resizing;
-        // A strip straddling the sidebar's right edge. It is a sibling of
-        // the card, not a child, because the card clips its children.
+        let resizing = self.resizing == Some(ResizeTarget::Sidebar);
+        // Sibling of the card (not a child) so card overflow clipping does not hide it.
         let handle = div()
             .id("sidebar-resize")
             .occlude()
@@ -273,7 +280,7 @@ impl Viewer {
                         this.sidebar_width = SIDEBAR_WIDTH;
                         this.save_state();
                     } else {
-                        this.resizing = true;
+                        this.resizing = Some(ResizeTarget::Sidebar);
                     }
                     cx.stop_propagation();
                     cx.notify();
@@ -324,6 +331,7 @@ impl Viewer {
                 )
             })
             .child(self.render_search_input(window, cx))
+            .children(self.render_filter_chips(cx))
             .when_some(summary, |d, summary| {
                 d.child(
                     div()
@@ -347,10 +355,6 @@ impl Viewer {
             .into_any_element()
     }
 
-    /// Renders the search field at the top of the sidebar.
-    ///
-    /// The field is drawn by hand rather than with a text input: the query
-    /// only ever grows or shrinks at its end, so the caret is always last.
     fn render_search_input(&self, window: &mut Window, cx: &mut Context<Self>) -> Stateful<Div> {
         let theme = self.theme;
         let focused = self.search_focus.is_focused(window);
@@ -358,51 +362,67 @@ impl Viewer {
             .flex_none()
             .w(u(1.5))
             .h(u(15.0))
-            .ml(u(1.0))
             .when(focused, |d| d.bg(theme.accent));
+        let cut = clamp_char_boundary(&self.query, self.query_cursor);
+        let at_end = cut == self.query.len();
         let text = if self.query.is_empty() {
             div().flex().items_center().child(caret).child(
                 div()
+                    .ml(u(1.0))
                     .text_color(theme.text_faint)
                     .child("Search propositions"),
             )
-        } else {
-            let query = div().child(SharedString::from(self.query.clone()));
-            let query = if self.replace_query && focused {
-                // The whole query is "selected": the next key replaces it.
-                query.bg(with_alpha(theme.accent, 0.25)).rounded(u(3.0))
-            } else {
-                query
-            };
+        } else if self.replace_query && focused {
             div()
                 .flex()
                 .items_center()
+                .justify_end()
                 .overflow_hidden()
                 .whitespace_nowrap()
-                .child(query)
+                .child(
+                    div()
+                        .bg(with_alpha(theme.accent, 0.25))
+                        .rounded(u(3.0))
+                        .child(SharedString::from(self.query.clone())),
+                )
                 .child(caret)
-        };
-
-        let trailing = if self.query.is_empty() {
-            kbd("ctrl-k", &theme, &self.fonts).into_any_element()
         } else {
+            let before = SharedString::from(self.query[..cut].to_string());
+            let after = SharedString::from(self.query[cut..].to_string());
             div()
-                .id("clear-query")
-                .flex_none()
-                .size(u(20.0))
                 .flex()
                 .items_center()
-                .justify_center()
-                .rounded(u(4.0))
-                .cursor_pointer()
-                .hover(|s| s.bg(theme.hover))
-                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                .on_click(
-                    cx.listener(|this, _: &ClickEvent, _, cx| this.set_query(String::new(), cx)),
-                )
-                .child(icon(Icon::X, 12.0, theme.text_faint))
-                .into_any_element()
+                .when(at_end, |d| d.justify_end())
+                .overflow_hidden()
+                .whitespace_nowrap()
+                .when(!before.is_empty(), |d| d.child(before))
+                .child(caret)
+                .when(!after.is_empty(), |d| d.child(after))
         };
+
+        let trailing =
+            if !self.query.is_empty() || !self.scoped_chats.is_empty() || self.scoped_pinned {
+                div()
+                    .id("clear-query")
+                    .flex_none()
+                    .size(u(20.0))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .rounded(u(4.0))
+                    .cursor_pointer()
+                    .hover(|s| s.bg(theme.hover))
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                        this.scoped_chats.clear();
+                        this.scoped_pinned = false;
+                        this.set_query(String::new(), Some(0), cx);
+                    }))
+                    .child(icon(Icon::X, 12.0, theme.text_faint))
+                    .into_any_element()
+            } else {
+                kbd("ctrl-k", &theme, &self.fonts).into_any_element()
+            };
 
         div()
             .id("search-input")
@@ -440,6 +460,96 @@ impl Viewer {
             .child(trailing)
     }
 
+    fn render_filter_chips(&self, cx: &mut Context<Self>) -> Option<Div> {
+        let show_pin_toggle = !self.pins.is_empty() && (self.searching() || self.scoped_pinned);
+        if self.scoped_chats.is_empty() && !show_pin_toggle {
+            return None;
+        }
+        let theme = self.theme;
+        let mut bar = div()
+            .px_3()
+            .pt_1p5()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap_1();
+        if show_pin_toggle {
+            let active = self.scoped_pinned;
+            bar = bar.child(
+                div()
+                    .id("chip-pinned")
+                    .h(u(22.0))
+                    .px_2()
+                    .flex()
+                    .items_center()
+                    .gap_1()
+                    .rounded_full()
+                    .border_1()
+                    .border_color(if active { theme.accent } else { theme.border })
+                    .bg(if active {
+                        with_alpha(theme.accent, 0.14)
+                    } else {
+                        theme.field
+                    })
+                    .text_size(TEXT_XS)
+                    .text_color(if active {
+                        theme.accent
+                    } else {
+                        theme.text_muted
+                    })
+                    .cursor_pointer()
+                    .hover(|s| s.bg(theme.hover))
+                    .on_click(
+                        cx.listener(|this, _: &ClickEvent, _, cx| this.toggle_pinned_filter(cx)),
+                    )
+                    .child(icon(
+                        Icon::Pin,
+                        10.0,
+                        if active {
+                            theme.accent
+                        } else {
+                            theme.text_faint
+                        },
+                    ))
+                    .child("Pinned")
+                    .when(active, |d| d.child(icon(Icon::X, 10.0, theme.accent))),
+            );
+        }
+        for &c in &self.scoped_chats {
+            let chat = &self.graph.chats[c];
+            bar = bar.child(
+                div()
+                    .id(("chip-chat", c))
+                    .max_w_full()
+                    .h(u(22.0))
+                    .px_2()
+                    .flex()
+                    .items_center()
+                    .gap_1()
+                    .rounded_full()
+                    .border_1()
+                    .border_color(theme.accent)
+                    .bg(with_alpha(theme.accent, 0.14))
+                    .text_size(TEXT_XS)
+                    .text_color(theme.text)
+                    .cursor_pointer()
+                    .hover(|s| s.bg(theme.hover))
+                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                        this.remove_chat_filter(c, cx)
+                    }))
+                    .child(dot(theme.region_label(region_hue(&chat.id)), 6.0))
+                    .child(
+                        div()
+                            .min_w_0()
+                            .truncate()
+                            .child(SharedString::from(chat.display_title().to_string())),
+                    )
+                    .child(icon(Icon::X, 10.0, theme.accent)),
+            );
+        }
+        Some(bar)
+    }
+
     /// Renders sidebar row `ix`.
     fn render_row(&mut self, ix: usize, cx: &mut Context<Self>) -> AnyElement {
         let theme = self.theme;
@@ -454,6 +564,22 @@ impl Viewer {
             .cursor_pointer()
             .when(is_cursor, |d| d.bg(theme.active))
             .when(!is_cursor, |d| d.hover(|s| s.bg(theme.hover)))
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(move |this, e: &MouseDownEvent, _, cx| {
+                    let target = match row {
+                        ListRow::Group(g) if g < this.graph.chats.len() => {
+                            Some(ContextMenuTarget::Chat(g))
+                        }
+                        ListRow::Node { node, .. } => Some(ContextMenuTarget::Node(node)),
+                        _ => None,
+                    };
+                    if let Some(target) = target {
+                        cx.stop_propagation();
+                        this.open_context_menu(e.position, target, cx);
+                    }
+                }),
+            )
             .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.activate_row(ix, cx)));
 
         // The list lays rows out at their content width unless told
@@ -465,18 +591,30 @@ impl Viewer {
                 let pinned = g == self.pinned_group();
                 let chat = self.graph.chats.get(g);
                 let (title, untitled) = match chat {
-                    Some(chat) => (chat.display_title().to_string(), chat.title.is_none()),
-                    None if pinned => ("Pinned".to_string(), false),
-                    None => ("Without a chat".to_string(), true),
+                    Some(chat) => (
+                        SharedString::from(chat.display_title().to_string()),
+                        chat.title.is_none(),
+                    ),
+                    None if pinned => (SharedString::new_static("Pinned"), false),
+                    None => (SharedString::new_static("Without a chat"), true),
                 };
-                // The chat icon takes the chat's region color, tying the
-                // heading to its region on the canvas.
                 let (glyph, marker) = match chat {
                     Some(chat) => (Icon::Chat, theme.region_label(region_hue(&chat.id))),
-                    None if pinned => (Icon::Pin, theme.accent.into()),
-                    None => (Icon::Chat, theme.text_faint.into()),
+                    None if pinned => (Icon::Pin, theme.accent),
+                    None => (Icon::Chat, theme.text_faint),
                 };
                 let fonts = self.fonts.clone();
+                let filter_btn = chat.is_some().then(|| {
+                    icon_button(("filter-chat", g), Icon::Filter, true, false, &theme)
+                        .size(u(22.0))
+                        .invisible()
+                        .group_hover("chat-row", |s| s.visible())
+                        .tooltip(tooltip("Search within this chat", None, &theme, &fonts))
+                        .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                            cx.stop_propagation();
+                            this.filter_chat(g, window, cx);
+                        }))
+                });
                 let frame = chat.is_some().then(|| {
                     icon_button(("frame-chat", g), Icon::Locate, true, false, &theme)
                         .size(u(22.0))
@@ -488,13 +626,29 @@ impl Viewer {
                             this.frame_chat(g, cx);
                         }))
                 });
+                let copy_pins = (pinned && !self.pins.is_empty()).then(|| {
+                    icon_button("copy-pins", Icon::Copy, true, false, &theme)
+                        .size(u(22.0))
+                        .invisible()
+                        .group_hover("chat-row", |s| s.visible())
+                        .tooltip(tooltip(
+                            "Copy all pinned propositions",
+                            None,
+                            &theme,
+                            &fonts,
+                        ))
+                        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                            cx.stop_propagation();
+                            this.copy_all_pins(cx);
+                        }))
+                });
                 base.mt_1()
                     .group("chat-row")
                     .h(u(32.0))
                     .px_2()
                     .flex()
                     .items_center()
-                    .gap_2()
+                    .gap_1p5()
                     .child(icon(
                         if collapsed {
                             Icon::ChevronRight
@@ -519,7 +673,9 @@ impl Viewer {
                             })
                             .child(title),
                     )
+                    .children(filter_btn)
                     .children(frame)
+                    .children(copy_pins)
                     .child(badge(format!("{}", self.group_nodes(g).len()), &theme))
                     .into_any_element()
             }
@@ -527,13 +683,19 @@ impl Viewer {
                 let n = &self.graph.nodes[node];
                 let hit = hit.map(|h| &self.hits[h]);
                 let matched = HighlightStyle {
-                    color: Some(theme.matched.into()),
+                    color: Some(theme.matched),
                     font_weight: Some(FontWeight::BOLD),
                     ..Default::default()
                 };
-                let styled = |text: String, ranges: Vec<std::ops::Range<usize>>| {
-                    StyledText::new(SharedString::from(text))
-                        .with_highlights(ranges.into_iter().map(|r| (r, matched)))
+                let styled = |text: String, ranges: Vec<std::ops::Range<usize>>| -> AnyElement {
+                    let s = SharedString::from(text);
+                    if ranges.is_empty() {
+                        s.into_any_element()
+                    } else {
+                        StyledText::new(s)
+                            .with_highlights(ranges.into_iter().map(|r| (r, matched)))
+                            .into_any_element()
+                    }
                 };
                 let name = styled(
                     n.name.clone(),
@@ -573,9 +735,20 @@ impl Viewer {
                     .flatten()
                     .map(|t| SharedString::from(t.to_string()));
                 let is_selected = self.selected == Some(node);
-                // Pinned rows outside the pinned group carry a pin, so a
-                // pinned proposition is recognizable wherever it appears.
-                let pin_mark = self.pins.contains(&node) && group != Some(self.pinned_group());
+                let in_pinned_group = group == Some(self.pinned_group());
+                let pin_mark = self.pins.contains(&node) && !in_pinned_group;
+                let pin_key = in_pinned_group.then(|| {
+                    const KEYS: [&str; 9] = [
+                        "ctrl-1", "ctrl-2", "ctrl-3", "ctrl-4", "ctrl-5", "ctrl-6", "ctrl-7",
+                        "ctrl-8", "ctrl-9",
+                    ];
+                    self.pins
+                        .iter()
+                        .position(|&p| p == node)
+                        .and_then(|i| KEYS.get(i).copied())
+                });
+                let pin_key = pin_key.flatten();
+                let expand_preview = is_cursor && hit;
                 base.py_1p5()
                     .pr_2()
                     .pl(u(if group.is_some() { 14.0 } else { 6.0 }))
@@ -618,6 +791,7 @@ impl Viewer {
                                     .when(pin_mark, |d| {
                                         d.child(icon(Icon::Pin, 11.0, theme.accent))
                                     })
+                                    .when_some(pin_key, |d, k| d.child(kbd(k, &theme, &self.fonts)))
                                     .when_some(chat_tag, |d, tag| {
                                         d.child(
                                             div()
@@ -632,10 +806,15 @@ impl Viewer {
                             )
                             .child(
                                 div()
-                                    .truncate()
+                                    .when(!expand_preview, |d| d.truncate())
+                                    .when(expand_preview, |d| d.line_height(u(17.0)).pt_0p5())
                                     .font_family(self.fonts.prose.clone())
                                     .text_size(TEXT_SM)
-                                    .text_color(theme.text_faint)
+                                    .text_color(if expand_preview {
+                                        theme.text_muted
+                                    } else {
+                                        theme.text_faint
+                                    })
                                     .child(detail),
                             ),
                     )
@@ -647,7 +826,6 @@ impl Viewer {
 
     // ---- Toolbar ----
 
-    /// Renders the toolbar in the top right corner.
     fn render_toolbar(&self, cx: &mut Context<Self>) -> Div {
         let theme = self.theme;
         let fonts = &self.fonts;
@@ -656,6 +834,102 @@ impl Viewer {
         } else {
             (Icon::Moon, "Switch to Catppuccin Frappé")
         };
+        let canvas_active = self.view_mode == ViewMode::Canvas;
+        let mode_pill = |id: &'static str, title: SharedString, active: bool, mode: ViewMode| {
+            div()
+                .id(id)
+                .h(u(24.0))
+                .px_2()
+                .flex()
+                .items_center()
+                .rounded(u(6.0))
+                .text_size(TEXT_XS)
+                .font_weight(if active {
+                    FontWeight::SEMIBOLD
+                } else {
+                    FontWeight::NORMAL
+                })
+                .text_color(if active {
+                    theme.accent
+                } else {
+                    theme.text_muted
+                })
+                .when(active, |d| d.bg(with_alpha(theme.accent, 0.14)))
+                .when(!active, |d| d.hover(|s| s.bg(theme.hover)))
+                .cursor_pointer()
+                .on_click(
+                    cx.listener(move |this, _: &ClickEvent, _, cx| this.set_view_mode(mode, cx)),
+                )
+                .child(title)
+        };
+        let compare_label = if self.pins.is_empty() {
+            SharedString::new_static("Compare")
+        } else {
+            SharedString::from(format!("Compare {}", self.pins.len()))
+        };
+        let mode_switch = div()
+            .id("view-mode")
+            .p_0p5()
+            .flex()
+            .items_center()
+            .gap_0p5()
+            .rounded(u(8.0))
+            .bg(theme.field)
+            .tooltip(tooltip(
+                "Canvas / Chains (ctrl-m) / Compare pins (ctrl-e)",
+                None,
+                &theme,
+                fonts,
+            ))
+            .child(mode_pill(
+                "mode-canvas",
+                SharedString::new_static("Canvas"),
+                canvas_active,
+                ViewMode::Canvas,
+            ))
+            .child(mode_pill(
+                "mode-chains",
+                SharedString::new_static("Chains"),
+                self.view_mode == ViewMode::Chains,
+                ViewMode::Chains,
+            ))
+            .child(mode_pill(
+                "mode-compare",
+                compare_label,
+                self.view_mode == ViewMode::Compare,
+                ViewMode::Compare,
+            ));
+
+        let copy_mode = div()
+            .id("copy-format")
+            .h(u(26.0))
+            .px_1p5()
+            .flex()
+            .items_center()
+            .rounded(u(6.0))
+            .text_size(TEXT_XS)
+            .font_weight(FontWeight::SEMIBOLD)
+            .text_color(if self.plain_copy {
+                theme.accent
+            } else {
+                theme.text_muted
+            })
+            .when(self.plain_copy, |d| d.bg(with_alpha(theme.accent, 0.14)))
+            .cursor_pointer()
+            .hover(|s| s.bg(theme.hover))
+            .tooltip(tooltip(
+                if self.plain_copy {
+                    "Copying as plain text (click for Markdown)"
+                } else {
+                    "Copying as Markdown (click for plain text)"
+                },
+                Some("ctrl-shift-m"),
+                &theme,
+                fonts,
+            ))
+            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.toggle_plain_copy(cx)))
+            .child(if self.plain_copy { "TXT" } else { "MD" });
+
         card(&theme)
             .absolute()
             .top(u(GAP))
@@ -665,6 +939,8 @@ impl Viewer {
             .flex()
             .items_center()
             .gap_0p5()
+            .child(mode_switch)
+            .child(divider(&theme))
             .child(
                 icon_button(
                     "back",
@@ -692,49 +968,102 @@ impl Viewer {
                 icon_button(
                     "center",
                     Icon::Locate,
-                    self.selected.is_some(),
+                    self.selected.is_some() && canvas_active,
                     false,
                     &theme,
                 )
-                .tooltip(tooltip("Frame selection", Some("enter"), &theme, fonts))
+                .tooltip(tooltip(
+                    "Frame selection (shift-enter: full derivation)",
+                    Some("enter"),
+                    &theme,
+                    fonts,
+                ))
                 .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                    this.frame_selection();
-                    cx.notify();
+                    if this.selected.is_some() && this.view_mode == ViewMode::Canvas {
+                        this.frame_selection();
+                        cx.notify();
+                    }
                 })),
             )
             .child(
-                icon_button("fit", Icon::Maximize, true, false, &theme)
+                icon_button("fit", Icon::Maximize, canvas_active, false, &theme)
                     .tooltip(tooltip("Fit whole graph", Some("ctrl-0"), &theme, fonts))
-                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.fit_all(cx))),
+                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                        if this.view_mode == ViewMode::Canvas {
+                            this.fit_all(cx);
+                        }
+                    })),
             )
             .child(divider(&theme))
             .child(
-                icon_button("regions", Icon::Layers, true, self.show_regions, &theme)
-                    .tooltip(tooltip(
-                        if self.show_regions {
-                            "Hide chat regions"
-                        } else {
-                            "Show chat regions"
-                        },
-                        Some("ctrl-g"),
-                        &theme,
-                        fonts,
-                    ))
-                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.toggle_regions(cx))),
+                icon_button(
+                    "focus",
+                    Icon::EyeOff,
+                    canvas_active,
+                    self.focus_mode,
+                    &theme,
+                )
+                .tooltip(tooltip(
+                    if self.focus_mode {
+                        "Show unrelated nodes"
+                    } else {
+                        "Hide unrelated nodes"
+                    },
+                    Some("ctrl-h"),
+                    &theme,
+                    fonts,
+                ))
+                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                    if this.view_mode == ViewMode::Canvas {
+                        this.toggle_focus_mode(cx);
+                    }
+                })),
             )
             .child(
                 icon_button(
-                    "help",
-                    Icon::Keyboard,
-                    self.selected.is_none(),
-                    self.help_open && self.selected.is_none(),
+                    "regions",
+                    Icon::Layers,
+                    canvas_active,
+                    self.show_regions,
                     &theme,
                 )
-                .tooltip(tooltip("Keyboard shortcuts", Some("?"), &theme, fonts))
+                .tooltip(tooltip(
+                    if self.show_regions {
+                        "Hide chat regions"
+                    } else {
+                        "Show chat regions"
+                    },
+                    Some("ctrl-g"),
+                    &theme,
+                    fonts,
+                ))
                 .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                    this.help_open = !this.help_open;
-                    cx.notify();
+                    if this.view_mode == ViewMode::Canvas {
+                        this.toggle_regions(cx);
+                    }
                 })),
+            )
+            .child(copy_mode)
+            .child(divider(&theme))
+            .child(
+                icon_button("reload", Icon::Refresh, !self.reloading, false, &theme)
+                    .tooltip(tooltip(
+                        "Reload from LearnHarness (auto-updates live)",
+                        Some("f5"),
+                        &theme,
+                        fonts,
+                    ))
+                    .on_click(
+                        cx.listener(|this, _: &ClickEvent, _, cx| this.reload_graph(true, cx)),
+                    ),
+            )
+            .child(
+                icon_button("help", Icon::Keyboard, true, self.help_open, &theme)
+                    .tooltip(tooltip("Keyboard shortcuts", Some("?"), &theme, fonts))
+                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                        this.help_open = !this.help_open;
+                        cx.notify();
+                    })),
             )
             .child(
                 icon_button("theme", theme_icon, true, false, &theme)
@@ -745,8 +1074,6 @@ impl Viewer {
 
     // ---- Detail card ----
 
-    /// Renders the card describing the selected proposition, or the
-    /// shortcut card if nothing is selected.
     fn render_detail(&self, window: &mut Window, cx: &mut Context<Self>) -> Option<AnyElement> {
         let theme = self.theme;
         // `top` is in pixels at a scale of 1, for `u`; `max_h` is in window
@@ -754,11 +1081,7 @@ impl Viewer {
         let top = GAP + TOOLBAR_HEIGHT + 8.0;
         let max_h =
             (f32::from(window.viewport_size().height) - (top + GAP) * self.ui_scale).max(120.0);
-        let Some(sel) = self.selected else {
-            return self
-                .help_open
-                .then(|| self.render_help(top, max_h, cx).into_any_element());
-        };
+        let sel = self.selected?;
         let graph = &self.graph;
         let node = &graph.nodes[sel];
         let fonts = &self.fonts;
@@ -820,6 +1143,47 @@ impl Viewer {
             );
 
         let mut body: Vec<AnyElement> = Vec::new();
+        let crumbs: Vec<(usize, usize)> = self
+            .back
+            .iter()
+            .enumerate()
+            .filter_map(|(i, opt)| opt.map(|n| (i, n)))
+            .rev()
+            .take(3)
+            .collect::<Vec<_>>()
+            .into_iter()
+            .rev()
+            .collect();
+        if !crumbs.is_empty() {
+            let mut trail = div().flex().flex_wrap().items_center().gap_1();
+            for (back_ix, n) in crumbs {
+                let name = SharedString::from(graph.nodes[n].name.clone());
+                trail = trail
+                    .child(
+                        div()
+                            .id(("crumb", back_ix))
+                            .max_w(u(110.0))
+                            .truncate()
+                            .px_1()
+                            .rounded(u(4.0))
+                            .text_size(TEXT_XS)
+                            .text_color(theme.text_faint)
+                            .cursor_pointer()
+                            .hover(|s| s.bg(theme.hover).text_color(theme.text))
+                            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                                this.jump_back_to(back_ix, cx)
+                            }))
+                            .child(name),
+                    )
+                    .child(
+                        div()
+                            .text_size(TEXT_XS)
+                            .text_color(theme.border)
+                            .child("\u{203a}"),
+                    );
+            }
+            body.push(trail.into_any_element());
+        }
         body.push(
             div()
                 .flex()
@@ -832,7 +1196,7 @@ impl Viewer {
                         .text_size(TEXT_BASE)
                         .line_height(u(21.0))
                         .text_color(theme.text_muted)
-                        .child(SharedString::from(node.statement.clone())),
+                        .child(ui::prose(&node.statement, &theme)),
                 )
                 .into_any_element(),
         );
@@ -856,10 +1220,19 @@ impl Viewer {
                         .bg(theme.field)
                         .cursor_pointer()
                         .hover(|s| s.bg(theme.hover))
-                        .tooltip(tooltip("Show in sidebar", None, &theme, fonts))
-                        .on_click(
-                            cx.listener(move |this, _: &ClickEvent, _, cx| this.show_chat(c, cx)),
-                        )
+                        .tooltip(tooltip(
+                            "Click: show in sidebar · Shift-click: filter search",
+                            None,
+                            &theme,
+                            fonts,
+                        ))
+                        .on_click(cx.listener(move |this, e: &ClickEvent, window, cx| {
+                            if e.modifiers().shift {
+                                this.filter_chat(c, window, cx);
+                            } else {
+                                this.show_chat(c, cx);
+                            }
+                        }))
                         .child(icon(
                             Icon::Chat,
                             12.0,
@@ -878,8 +1251,8 @@ impl Viewer {
             body.push(chips.into_any_element());
         }
 
-        if let Some((target, steps)) = &self.path {
-            body.push(self.render_path(sel, *target, steps, cx).into_any_element());
+        if let Some(active) = &self.path {
+            body.push(self.render_path(sel, active, cx).into_any_element());
         }
 
         if !node.aliases.is_empty() {
@@ -893,7 +1266,7 @@ impl Viewer {
                         .font_family(fonts.prose.clone())
                         .text_size(TEXT_SM)
                         .text_color(theme.text_muted)
-                        .child(SharedString::from(alias.clone())),
+                        .child(ui::prose(alias, &theme)),
                 );
             }
             if node.aliases.len() > ALIASES_SHOWN {
@@ -912,216 +1285,388 @@ impl Viewer {
             );
         }
 
-        // Number keys jump to the first nine distinct linked propositions;
-        // each shows its key at its first occurrence in the card.
-        let targets = self.jump_targets();
-        let mut numbered = std::collections::HashSet::new();
-        let mut number = |node: usize| {
-            let n = targets.iter().position(|&t| t == node)? + 1;
-            (n <= 9 && numbered.insert(node)).then_some(n)
+        let tab_btn = |id: &'static str, title: &'static str, count: usize, tab: DetailTab| {
+            let active = self.detail_tab == tab;
+            div()
+                .id(id)
+                .flex_1()
+                .h(u(26.0))
+                .px_2()
+                .flex()
+                .items_center()
+                .justify_center()
+                .gap_1p5()
+                .rounded(u(6.0))
+                .text_size(TEXT_XS)
+                .font_weight(if active {
+                    FontWeight::SEMIBOLD
+                } else {
+                    FontWeight::NORMAL
+                })
+                .text_color(if active {
+                    theme.accent
+                } else {
+                    theme.text_muted
+                })
+                .when(active, |d| d.bg(with_alpha(theme.accent, 0.14)))
+                .when(!active, |d| d.hover(|s| s.bg(theme.hover)))
+                .cursor_pointer()
+                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                    this.detail_tab = tab;
+                    this.detail_scroll.set_offset(gpui::point(px(0.0), px(0.0)));
+                    cx.notify();
+                }))
+                .child(title)
+                .when(count > 0, |d| {
+                    d.child(
+                        div()
+                            .text_size(TEXT_XS)
+                            .text_color(if active {
+                                theme.accent
+                            } else {
+                                theme.text_faint
+                            })
+                            .child(format!("{count}")),
+                    )
+                })
         };
-
-        // Every clickable row in the card needs a distinct element id.
-        let mut link_id = 0usize;
-        let mut next_link = || {
-            link_id += 1;
-            ("link", link_id)
-        };
-
-        let count = node.concluded_by.len();
-        let mut follows = section("Follows from", Some(count), None, &theme);
-        if count == 0 {
-            follows = follows.child(muted("No recorded premises: a starting point.", &theme));
-        }
-        for (i, &c) in node.concluded_by.iter().enumerate() {
-            let chain = &graph.chains[c];
-            let mut block = inset_block(&theme);
-            if count > 1 {
-                block = block.child(
-                    div()
-                        .px_1p5()
-                        .pb_0p5()
-                        .text_size(TEXT_XS)
-                        .text_color(theme.text_faint)
-                        .child(format!("Argument {} of {count}", i + 1)),
-                );
-            }
-            for &p in &chain.premises {
-                block = block.child(self.node_link(next_link(), p, theme.premise, number(p), cx));
-            }
-            follows = follows.child(block);
-        }
-        body.push(follows.into_any_element());
-
-        let mut leads = section("Leads to", Some(node.premise_of.len()), None, &theme);
-        if node.premise_of.is_empty() {
-            leads = leads.child(muted("Not used as a premise yet.", &theme));
-        }
-        for &c in &node.premise_of {
-            let chain = &graph.chains[c];
-            let others: Vec<&str> = chain
-                .premises
-                .iter()
-                .filter(|&&p| p != sel)
-                .map(|&p| graph.nodes[p].name.as_str())
-                .collect();
-            let mut block = inset_block(&theme).child(self.node_link(
-                next_link(),
-                chain.conclusion,
-                theme.consequence,
-                number(chain.conclusion),
-                cx,
-            ));
-            if !others.is_empty() {
-                block = block.child(
-                    div()
-                        .pl(u(25.0))
-                        .pr_1p5()
-                        .text_size(TEXT_XS)
-                        .text_color(theme.text_faint)
-                        .child(format!("with {}", others.join(", "))),
-                );
-            }
-            leads = leads.child(block);
-        }
-        body.push(leads.into_any_element());
+        let direct_count = node.concluded_by.len() + node.premise_of.len();
+        let deriv_count = self
+            .tree
+            .iter()
+            .filter(|r| matches!(r, TreeRow::Node { .. }))
+            .count();
+        let cons_count = self
+            .consequences
+            .iter()
+            .filter(|r| matches!(r, TreeRow::Node { .. }))
+            .count();
+        body.push(
+            div()
+                .id("detail-tabs")
+                .p_0p5()
+                .flex()
+                .items_center()
+                .gap_0p5()
+                .rounded(u(8.0))
+                .border_1()
+                .border_color(theme.border)
+                .bg(theme.field)
+                .tooltip(tooltip("Switch tabs", Some("[ / ]"), &theme, fonts))
+                .child(tab_btn(
+                    "tab-direct",
+                    "Direct",
+                    direct_count,
+                    DetailTab::Direct,
+                ))
+                .child(tab_btn(
+                    "tab-deriv",
+                    "Derivation",
+                    deriv_count,
+                    DetailTab::Derivation,
+                ))
+                .child(tab_btn(
+                    "tab-cons",
+                    "Consequences",
+                    cons_count,
+                    DetailTab::Consequences,
+                ))
+                .into_any_element(),
+        );
 
         let depth = self.trace_depth;
-        let stepper = div()
-            .flex()
-            .items_center()
-            .gap_0p5()
-            .rounded(u(8.0))
-            .border_1()
-            .border_color(theme.border)
-            .bg(theme.field)
-            .child(
-                icon_button("depth-down", Icon::Minus, depth > 1, false, &theme)
+        let make_stepper = || {
+            div()
+                .flex()
+                .items_center()
+                .gap_0p5()
+                .rounded(u(8.0))
+                .border_1()
+                .border_color(theme.border)
+                .bg(theme.field)
+                .child(
+                    icon_button("depth-down", Icon::Minus, depth > 1, false, &theme)
+                        .size(u(22.0))
+                        .tooltip(tooltip("Trace fewer steps", None, &theme, fonts))
+                        .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                            this.set_trace_depth(depth.saturating_sub(1), cx)
+                        })),
+                )
+                .child(
+                    div()
+                        .px_1()
+                        .text_size(TEXT_XS)
+                        .text_color(theme.text_muted)
+                        .child(format!("depth {depth}")),
+                )
+                .child(
+                    icon_button(
+                        "depth-up",
+                        Icon::Plus,
+                        depth < MAX_TRACE_DEPTH,
+                        false,
+                        &theme,
+                    )
                     .size(u(22.0))
-                    .tooltip(tooltip("Trace fewer steps", None, &theme, fonts))
-                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                        this.set_trace_depth(depth.saturating_sub(1), cx)
-                    })),
+                    .tooltip(tooltip("Trace more steps", None, &theme, fonts))
+                    .on_click(cx.listener(
+                        move |this, _: &ClickEvent, _, cx| this.set_trace_depth(depth + 1, cx),
+                    )),
+                )
+        };
+
+        match self.detail_tab {
+            DetailTab::Direct => {
+                // Show key hints 1-9 only at each linked proposition's first occurrence.
+                let targets = self.jump_targets();
+                let mut numbered = 0u16;
+                let mut number = |node: usize| {
+                    let i = targets.iter().position(|&t| t == node)?;
+                    let bit = 1u16 << i;
+                    if numbered & bit != 0 {
+                        return None;
+                    }
+                    numbered |= bit;
+                    Some(i + 1)
+                };
+
+                let mut link_id = 0usize;
+                let mut next_link = || {
+                    link_id += 1;
+                    ("link", link_id)
+                };
+
+                let count = node.concluded_by.len();
+                let mut follows = section("Follows from", Some(count), None, &theme);
+                if count == 0 {
+                    follows =
+                        follows.child(muted("No recorded premises: a starting point.", &theme));
+                }
+                for (i, &c) in node.concluded_by.iter().enumerate() {
+                    let chain = &graph.chains[c];
+                    let mut block = inset_block(&theme);
+                    if count > 1 {
+                        block = block.child(
+                            div()
+                                .px_1p5()
+                                .pb_0p5()
+                                .text_size(TEXT_XS)
+                                .text_color(theme.text_faint)
+                                .child(format!("Argument {} of {count}", i + 1)),
+                        );
+                    }
+                    for &p in &chain.premises {
+                        block = block.child(self.node_link(
+                            next_link(),
+                            p,
+                            theme.premise,
+                            number(p),
+                            true,
+                            cx,
+                        ));
+                    }
+                    follows = follows.child(block);
+                }
+                body.push(follows.into_any_element());
+
+                let mut leads = section("Leads to", Some(node.premise_of.len()), None, &theme);
+                if node.premise_of.is_empty() {
+                    leads = leads.child(muted("Not used as a premise yet.", &theme));
+                }
+                for &c in &node.premise_of {
+                    let chain = &graph.chains[c];
+                    let others: Vec<&str> = chain
+                        .premises
+                        .iter()
+                        .filter(|&&p| p != sel)
+                        .map(|&p| graph.nodes[p].name.as_str())
+                        .collect();
+                    let mut block = inset_block(&theme).child(self.node_link(
+                        next_link(),
+                        chain.conclusion,
+                        theme.consequence,
+                        number(chain.conclusion),
+                        true,
+                        cx,
+                    ));
+                    if !others.is_empty() {
+                        block = block.child(
+                            div()
+                                .pl(u(25.0))
+                                .pr_1p5()
+                                .pb_0p5()
+                                .text_size(TEXT_XS)
+                                .text_color(theme.text_faint)
+                                .child(format!("with {}", others.join(", "))),
+                        );
+                    }
+                    leads = leads.child(block);
+                }
+                body.push(leads.into_any_element());
+            }
+            DetailTab::Derivation => {
+                let controls = div()
+                    .flex()
+                    .items_center()
+                    .gap_1()
+                    .child(
+                        icon_button(
+                            "copy-derivation",
+                            Icon::Copy,
+                            !self.tree.is_empty(),
+                            false,
+                            &theme,
+                        )
+                        .size(u(24.0))
+                        .tooltip(tooltip(
+                            "Copy derivation",
+                            Some("ctrl-shift-c"),
+                            &theme,
+                            fonts,
+                        ))
+                        .on_click(
+                            cx.listener(|this, _: &ClickEvent, _, cx| this.copy_derivation(cx)),
+                        ),
+                    )
+                    .child(make_stepper());
+                let mut derivation = section(
+                    "Derivation",
+                    None,
+                    Some(controls.into_any_element()),
+                    &theme,
+                );
+                if self.tree.is_empty() {
+                    derivation = derivation.child(muted("Nothing to trace.", &theme));
+                }
+                let mut tree = div().flex().flex_col();
+                for (i, row) in self.tree.iter().enumerate() {
+                    tree = tree.child(self.tree_row(("tree", i), row, theme.premise, cx));
+                }
+                body.push(derivation.child(tree).into_any_element());
+            }
+            DetailTab::Consequences => {
+                let controls = div()
+                    .flex()
+                    .items_center()
+                    .gap_1()
+                    .child(
+                        icon_button(
+                            "copy-consequences",
+                            Icon::Copy,
+                            !self.consequences.is_empty(),
+                            false,
+                            &theme,
+                        )
+                        .size(u(24.0))
+                        .tooltip(tooltip("Copy consequences", None, &theme, fonts))
+                        .on_click(
+                            cx.listener(|this, _: &ClickEvent, _, cx| this.copy_consequences(cx)),
+                        ),
+                    )
+                    .child(make_stepper());
+                let mut consequences = section(
+                    "Consequences",
+                    None,
+                    Some(controls.into_any_element()),
+                    &theme,
+                );
+                if self.consequences.is_empty() {
+                    consequences =
+                        consequences.child(muted("Nothing follows from it yet.", &theme));
+                }
+                let mut tree = div().flex().flex_col();
+                for (i, row) in self.consequences.iter().enumerate() {
+                    tree =
+                        tree.child(self.tree_row(("consequence", i), row, theme.consequence, cx));
+                }
+                body.push(consequences.child(tree).into_any_element());
+            }
+        }
+
+        let accent = theme.accent;
+        let resizing = self.resizing == Some(ResizeTarget::Detail);
+        let handle = div()
+            .id("detail-resize")
+            .occlude()
+            .absolute()
+            .top(u(top + 12.0))
+            .bottom(u(GAP + 12.0))
+            .right(u(GAP + self.detail_width - 4.0))
+            .w(u(8.0))
+            .flex()
+            .justify_center()
+            .cursor(gpui::CursorStyle::ResizeLeftRight)
+            .group("detail-resize")
+            .tooltip(tooltip(
+                "Drag to resize, double-click to reset",
+                None,
+                &theme,
+                fonts,
+            ))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, e: &MouseDownEvent, _, cx| {
+                    if e.click_count == 2 {
+                        this.detail_width = DETAIL_WIDTH;
+                        this.save_state();
+                    } else {
+                        this.resizing = Some(ResizeTarget::Detail);
+                    }
+                    cx.stop_propagation();
+                    cx.notify();
+                }),
             )
             .child(
                 div()
-                    .px_1()
-                    .text_size(TEXT_XS)
-                    .text_color(theme.text_muted)
-                    .child(format!("depth {depth}")),
-            )
-            .child(
-                icon_button(
-                    "depth-up",
-                    Icon::Plus,
-                    depth < MAX_TRACE_DEPTH,
-                    false,
-                    &theme,
-                )
-                .size(u(22.0))
-                .tooltip(tooltip("Trace more steps", None, &theme, fonts))
-                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                    this.set_trace_depth(depth + 1, cx)
-                })),
+                    .w(u(2.0))
+                    .h_full()
+                    .rounded_full()
+                    .when(resizing, |d| d.bg(accent))
+                    .group_hover("detail-resize", move |s| s.bg(with_alpha(accent, 0.6))),
             );
-        let controls = div()
-            .flex()
-            .items_center()
-            .gap_1()
-            .child(
-                icon_button(
-                    "copy-derivation",
-                    Icon::Copy,
-                    !self.tree.is_empty(),
-                    false,
-                    &theme,
-                )
-                .size(u(24.0))
-                .tooltip(tooltip(
-                    "Copy as Markdown",
-                    Some("ctrl-shift-c"),
-                    &theme,
-                    fonts,
-                ))
-                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.copy_derivation(cx))),
-            )
-            .child(stepper);
-        let mut derivation = section(
-            "Derivation",
-            None,
-            Some(controls.into_any_element()),
-            &theme,
-        );
-        if self.tree.is_empty() {
-            derivation = derivation.child(muted("Nothing to trace.", &theme));
-        }
-        let mut tree = div().flex().flex_col();
-        for (i, row) in self.tree.iter().enumerate() {
-            tree = tree.child(self.tree_row(("tree", i), row, theme.premise, cx));
-        }
-        body.push(derivation.child(tree).into_any_element());
 
-        let copy = icon_button(
-            "copy-consequences",
-            Icon::Copy,
-            !self.consequences.is_empty(),
-            false,
-            &theme,
-        )
-        .size(u(24.0))
-        .tooltip(tooltip("Copy as Markdown", None, &theme, fonts))
-        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.copy_consequences(cx)));
-        let mut consequences = section("Consequences", None, Some(copy.into_any_element()), &theme);
-        if self.consequences.is_empty() {
-            consequences = consequences.child(muted("Nothing follows from it yet.", &theme));
-        }
-        let mut tree = div().flex().flex_col();
-        for (i, row) in self.consequences.iter().enumerate() {
-            tree = tree.child(self.tree_row(("consequence", i), row, theme.consequence, cx));
-        }
-        body.push(consequences.child(tree).into_any_element());
+        let panel = card(&theme)
+            .id("detail")
+            .absolute()
+            .top(u(top))
+            .right(u(GAP))
+            .w(u(self.detail_width))
+            .max_h(px(max_h))
+            .flex()
+            .flex_col()
+            .overflow_hidden()
+            .child(header)
+            .child(
+                div()
+                    .id("detail-body")
+                    .flex_shrink(1.0)
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .track_scroll(&self.detail_scroll)
+                    .px_4()
+                    .pt_1()
+                    .pb_4()
+                    .flex()
+                    .flex_col()
+                    .gap_4()
+                    .children(body),
+            );
 
         Some(
-            card(&theme)
-                .id("detail")
+            div()
                 .absolute()
-                .top(u(top))
-                .right(u(GAP))
-                .w(u(DETAIL_WIDTH))
-                .max_h(px(max_h))
-                .flex()
-                .flex_col()
-                .overflow_hidden()
-                .child(header)
-                .child(
-                    div()
-                        .id("detail-body")
-                        .flex_shrink(1.0)
-                        .min_h_0()
-                        .overflow_y_scroll()
-                        .track_scroll(&self.detail_scroll)
-                        .px_4()
-                        .pt_1()
-                        .pb_4()
-                        .flex()
-                        .flex_col()
-                        .gap_5()
-                        .children(body),
-                )
+                .inset_0()
+                .child(panel)
+                .child(handle)
                 .into_any_element(),
         )
     }
 
-    /// Renders one row of the derivation or consequence tree, with element
-    /// id `id` and a dot in `color`.
-    ///
-    /// Each indentation level draws a vertical guide, so rows at the same
-    /// depth line up under their parent.
     fn tree_row(
         &self,
         id: (&'static str, usize),
         row: &TreeRow,
-        color: gpui::Rgba,
+        color: Hsla,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let theme = self.theme;
@@ -1159,69 +1704,103 @@ impl Viewer {
                 depth,
                 repeat,
                 more,
-            } => div()
-                .id(id)
-                .h(u(26.0))
-                .flex()
-                .items_center()
-                .rounded(u(6.0))
-                .cursor_pointer()
-                .hover(|s| s.bg(theme.hover))
-                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                    this.select(Some(node), true, true, cx)
-                }))
-                .children(guides(depth))
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .px_1p5()
-                        .flex()
-                        .items_center()
-                        .gap_2()
-                        .child(dot(
-                            if repeat {
-                                with_alpha(color, 0.45)
-                            } else {
-                                color.into()
-                            },
-                            7.0,
-                        ))
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .truncate()
-                                .text_size(TEXT_SM)
-                                .text_color(if repeat { theme.text_faint } else { theme.text })
-                                .child(SharedString::from(self.graph.nodes[node].name.clone())),
-                        )
-                        .when(repeat, |d| d.child(tag("seen", &theme)))
-                        .when(more, |d| d.child(tag("more", &theme))),
-                )
-                .into_any_element(),
+            } => {
+                let n = &self.graph.nodes[node];
+                div()
+                    .id(id)
+                    .h(u(26.0))
+                    .flex()
+                    .items_center()
+                    .rounded(u(6.0))
+                    .cursor_pointer()
+                    .hover(|s| s.bg(theme.hover))
+                    .tooltip(tooltip(n.statement.clone(), None, &theme, &self.fonts))
+                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                        this.select(Some(node), true, true, cx)
+                    }))
+                    .children(guides(depth))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .px_1p5()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(dot(
+                                if repeat {
+                                    with_alpha(color, 0.45)
+                                } else {
+                                    color
+                                },
+                                7.0,
+                            ))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_size(TEXT_SM)
+                                    .text_color(if repeat { theme.text_faint } else { theme.text })
+                                    .child(SharedString::from(n.name.clone())),
+                            )
+                            .when(repeat, |d| d.child(tag("seen", &theme)))
+                            .when(more, |d| d.child(tag("more", &theme))),
+                    )
+                    .into_any_element()
+            }
         }
     }
 
-    /// Renders the path from `from` to `target` along `steps` as a list of
-    /// propositions, each introduced by how it connects to the one before.
-    fn render_path(
-        &self,
-        from: usize,
-        target: usize,
-        steps: &[crate::data::PathStep],
-        cx: &mut Context<Self>,
-    ) -> Div {
+    fn render_path(&self, from: usize, active: &ActivePath, cx: &mut Context<Self>) -> Div {
         let theme = self.theme;
         let fonts = &self.fonts;
+        let mode_pill = active.has_causal.then(|| {
+            let causal = active.causal_forward.is_some();
+            div()
+                .id("path-mode")
+                .h(u(22.0))
+                .px_1p5()
+                .flex()
+                .items_center()
+                .rounded(u(6.0))
+                .border_1()
+                .border_color(if causal { theme.accent } else { theme.border })
+                .bg(if causal {
+                    with_alpha(theme.accent, 0.14)
+                } else {
+                    theme.field
+                })
+                .text_size(TEXT_XS)
+                .text_color(if causal {
+                    theme.accent
+                } else {
+                    theme.text_muted
+                })
+                .cursor_pointer()
+                .hover(|s| s.bg(theme.hover))
+                .tooltip(tooltip(
+                    if causal {
+                        "Directed derivation (click for shortest undirected)"
+                    } else {
+                        "Shortest undirected (click for directed derivation)"
+                    },
+                    None,
+                    &theme,
+                    fonts,
+                ))
+                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.toggle_path_mode(cx)))
+                .child(if causal { "directed" } else { "any" })
+        });
         let controls = div()
             .flex()
             .items_center()
             .gap_1()
+            .children(mode_pill)
             .child(
                 icon_button("copy-path", Icon::Copy, true, false, &theme)
                     .size(u(24.0))
-                    .tooltip(tooltip("Copy as Markdown", None, &theme, fonts))
+                    .tooltip(tooltip("Copy path", None, &theme, fonts))
                     .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.copy_path(cx))),
             )
             .child(
@@ -1230,12 +1809,17 @@ impl Viewer {
                     .tooltip(tooltip("Hide path", Some("esc"), &theme, fonts))
                     .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.clear_path(cx))),
             );
-        let mut list =
-            inset_block(&theme).child(self.node_link(("path", 0), from, theme.selected, None, cx));
+        let mut list = inset_block(&theme).child(self.node_link(
+            ("path", 0),
+            from,
+            theme.selected,
+            None,
+            false,
+            cx,
+        ));
         let mut prev = from;
-        for (i, step) in steps.iter().enumerate() {
+        for (i, step) in active.steps.iter().enumerate() {
             let chain = &self.graph.chains[step.chain];
-            // The premises besides the one the path runs through.
             let through = if step.supports { prev } else { step.node };
             let others: Vec<&str> = chain
                 .premises
@@ -1243,11 +1827,11 @@ impl Viewer {
                 .filter(|&&p| p != through)
                 .map(|&p| self.graph.nodes[p].name.as_str())
                 .collect();
-            let relation = match (step.supports, others.is_empty()) {
-                (true, true) => "supports".to_string(),
-                (true, false) => format!("with {}, supports", others.join(", ")),
-                (false, true) => "follows from".to_string(),
-                (false, false) => format!("follows from, with {}", others.join(", ")),
+            let relation: SharedString = match (step.supports, others.is_empty()) {
+                (true, true) => SharedString::new_static("supports"),
+                (true, false) => format!("with {}, supports", others.join(", ")).into(),
+                (false, true) => SharedString::new_static("follows from"),
+                (false, false) => format!("follows from, with {}", others.join(", ")).into(),
             };
             list = list
                 .child(
@@ -1258,13 +1842,18 @@ impl Viewer {
                         .text_color(theme.text_faint)
                         .child(relation),
                 )
-                .child(self.node_link(("path", i + 1), step.node, theme.accent, None, cx));
+                .child(self.node_link(("path", i + 1), step.node, theme.accent, None, false, cx));
             prev = step.node;
         }
-        let title = &self.graph.nodes[target].name;
+        let title = &self.graph.nodes[active.target].name;
+        let kind = match active.causal_forward {
+            Some(true) => "directed \u{2192}",
+            Some(false) => "directed \u{2190}",
+            None => "undirected",
+        };
         section(
             "Path",
-            Some(steps.len()),
+            Some(active.steps.len()),
             Some(controls.into_any_element()),
             &theme,
         )
@@ -1272,55 +1861,72 @@ impl Viewer {
             div()
                 .text_size(TEXT_XS)
                 .text_color(theme.text_faint)
-                .child(format!("to {title}")),
+                .child(format!("to {title} ({kind})")),
         )
         .child(list)
     }
 
-    /// Returns a clickable row naming `node`, marked with a dot in `color`,
-    /// that selects the node when clicked. A `number` from 1 to 9 is shown
-    /// as the key that jumps to the node.
     fn node_link(
         &self,
         id: (&'static str, usize),
         node: usize,
-        color: gpui::Rgba,
+        color: Hsla,
         number: Option<usize>,
+        show_statement: bool,
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
         const DIGITS: [&str; 9] = ["1", "2", "3", "4", "5", "6", "7", "8", "9"];
         let theme = self.theme;
+        let n = &self.graph.nodes[node];
         let key = number.and_then(|n| DIGITS.get(n.wrapping_sub(1)).copied());
         div()
             .id(id)
-            .h(u(28.0))
+            .py_1()
             .px_1p5()
             .flex()
-            .items_center()
-            .gap_2()
+            .flex_col()
+            .gap_0p5()
             .rounded(u(6.0))
             .cursor_pointer()
             .hover(|s| s.bg(theme.hover))
+            .tooltip(tooltip(n.statement.clone(), None, &theme, &self.fonts))
             .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                 this.select(Some(node), true, true, cx)
             }))
-            .child(dot(color, 7.0))
             .child(
                 div()
-                    .flex_1()
-                    .min_w_0()
-                    .truncate()
-                    .text_size(TEXT_SM)
-                    .text_color(theme.text)
-                    .child(SharedString::from(self.graph.nodes[node].name.clone())),
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(dot(color, 7.0))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .text_size(TEXT_SM)
+                            .text_color(theme.text)
+                            .child(SharedString::from(n.name.clone())),
+                    )
+                    .when_some(key, |d, key| d.child(kbd(key, &theme, &self.fonts))),
             )
-            .when_some(key, |d, key| d.child(kbd(key, &theme, &self.fonts)))
+            .when(show_statement && !n.statement.is_empty(), |d| {
+                d.child(
+                    div()
+                        .pl(u(15.0))
+                        .truncate()
+                        .font_family(self.fonts.prose.clone())
+                        .text_size(TEXT_XS)
+                        .text_color(theme.text_faint)
+                        .child(SharedString::from(n.statement.clone())),
+                )
+            })
     }
 
-    /// Renders the shortcut card shown while nothing is selected.
-    fn render_help(&self, top: f32, max_h: f32, cx: &mut Context<Self>) -> Stateful<Div> {
+    fn render_help(&self, window: &Window, cx: &mut Context<Self>) -> Stateful<Div> {
         let theme = self.theme;
         let fonts = &self.fonts;
+        let max_h = (f32::from(window.viewport_size().height) - 96.0).max(200.0);
         let line = |keys: &'static [&'static str], what: &'static str| {
             div()
                 .flex()
@@ -1340,16 +1946,14 @@ impl Viewer {
                         .children(keys.iter().map(|k| kbd(k, &theme, fonts))),
                 )
         };
-        card(&theme)
+        let modal = card(&theme)
             .id("help")
-            .absolute()
-            .top(u(top))
-            .right(u(GAP))
-            .w(u(300.0))
+            .w(u(380.0))
             .max_h(px(max_h))
             .overflow_hidden()
             .flex()
             .flex_col()
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .child(
                 div()
                     .pl_4()
@@ -1380,34 +1984,416 @@ impl Viewer {
                     .flex()
                     .flex_col()
                     .gap_2()
-                    .child(
-                        div()
-                            .pb_1()
-                            .font_family(fonts.prose.clone())
-                            .text_size(TEXT_SM)
-                            .text_color(theme.text_faint)
-                            .child("Select a proposition to trace the chains around it."),
-                    )
-                    .child(line(&["ctrl-k"], "Search"))
+                    .child(line(&["ctrl-k", "ctrl-v"], "Search / paste from anywhere"))
                     .child(line(
-                        &["in:chat", "\"phrase\""],
-                        "Filter by chat, exact phrase",
+                        &["in:chat", "in:pinned", "\"phrase\""],
+                        "Filter chat, pins, exact phrase",
                     ))
-                    .child(line(&["up", "down"], "Move through the list"))
-                    .child(line(&["enter"], "Open, or frame selection"))
-                    .child(line(&["esc"], "Clear search, deselect"))
+                    .child(line(
+                        &["a | b", "!word", "^pre"],
+                        "Search OR, exclude, prefix",
+                    ))
+                    .child(line(&["ctrl-m", "ctrl-e"], "Chains view / Compare pins"))
+                    .child(line(
+                        &["up", "down", "left", "right", "space"],
+                        "Navigate list / expand Chains",
+                    ))
+                    .child(line(
+                        &["enter", "shift-enter"],
+                        "Frame selection / full derivation",
+                    ))
+                    .child(line(
+                        &["j", "k", "[", "]"],
+                        "Scroll detail / switch detail tabs",
+                    ))
+                    .child(line(&["1-9", "alt-1-9"], "Jump to linked proposition"))
+                    .child(line(&["ctrl-1-9"], "Jump to pinned proposition"))
                     .child(line(&["alt-left", "alt-right"], "Back, forward"))
-                    .child(line(&["1-9"], "Jump to a linked proposition"))
-                    .child(line(&["ctrl-r"], "Find path to another"))
+                    .child(line(&["ctrl-r"], "Find path (prefers directed)"))
                     .child(line(&["ctrl-d"], "Pin or unpin"))
+                    .child(line(&["ctrl-h"], "Focus mode (hide unrelated)"))
+                    .child(line(
+                        &["ctrl-c", "ctrl-shift-c"],
+                        "Copy proposition / derivation",
+                    ))
+                    .child(line(&["ctrl-shift-m"], "Toggle Markdown / plain copy"))
                     .child(line(&["ctrl-shift-=", "ctrl-shift--"], "Text size"))
-                    .child(line(&["ctrl-c"], "Copy proposition"))
-                    .child(line(&["ctrl-shift-c"], "Copy derivation"))
-                    .child(line(&["ctrl-0"], "Fit whole graph"))
-                    .child(line(&["ctrl-b"], "Toggle sidebar"))
-                    .child(line(&["ctrl-g"], "Toggle chat regions"))
-                    .child(line(&["ctrl-t"], "Toggle theme")),
+                    .child(line(
+                        &["ctrl-0", "ctrl-b", "ctrl-g"],
+                        "Fit all, sidebar, regions",
+                    ))
+                    .child(line(
+                        &["f5", "ctrl-t", "esc"],
+                        "Reload, theme, close/deselect",
+                    )),
+            );
+        div()
+            .id("help-backdrop")
+            .absolute()
+            .inset_0()
+            .bg(gpui::hsla(0.0, 0.0, 0.0, 0.35))
+            .flex()
+            .items_center()
+            .justify_center()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _: &MouseDownEvent, _, cx| {
+                    this.help_open = false;
+                    cx.stop_propagation();
+                    cx.notify();
+                }),
             )
+            .child(modal)
+    }
+
+    fn render_context_menu(
+        &self,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> Option<Stateful<Div>> {
+        let menu = self.context_menu.as_ref()?;
+        let theme = self.theme;
+        let fonts = &self.fonts;
+        let vp = window.viewport_size();
+        let (vw, vh) = (f32::from(vp.width), f32::from(vp.height));
+        let width = 240.0;
+        let s = self.ui_scale;
+        let (x, y) = (f32::from(menu.position.x), f32::from(menu.position.y));
+
+        let sep = || {
+            div()
+                .my_1()
+                .h(px(1.0))
+                .w_full()
+                .bg(with_alpha(theme.border, 0.7))
+                .into_any_element()
+        };
+        type MenuAction = Box<dyn Fn(&mut Viewer, &mut Window, &mut Context<Viewer>)>;
+        let item = |id: &'static str,
+                    glyph: Icon,
+                    text: SharedString,
+                    shortcut: Option<&'static str>,
+                    color: Hsla,
+                    action: MenuAction|
+         -> AnyElement {
+            div()
+                .id(id)
+                .h(u(28.0))
+                .px_2()
+                .flex()
+                .items_center()
+                .gap_2()
+                .rounded(u(6.0))
+                .cursor_pointer()
+                .hover(|s| s.bg(theme.hover))
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                    this.context_menu = None;
+                    action(this, window, cx);
+                    cx.notify();
+                }))
+                .child(icon(glyph, 13.0, color))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
+                        .text_size(TEXT_SM)
+                        .text_color(theme.text)
+                        .child(text),
+                )
+                .when_some(shortcut, |d, k| d.child(kbd(k, &theme, fonts)))
+                .into_any_element()
+        };
+
+        let mut rows: Vec<AnyElement> = Vec::new();
+        match menu.target {
+            ContextMenuTarget::Node(node) => {
+                let n = &self.graph.nodes[node];
+                let pinned = self.pins.contains(&node);
+                rows.push(
+                    div()
+                        .px_2()
+                        .py_1()
+                        .truncate()
+                        .text_size(TEXT_XS)
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(theme.text_faint)
+                        .child(SharedString::from(n.name.clone()))
+                        .into_any_element(),
+                );
+                rows.push(sep());
+                rows.push(item(
+                    "ctx-frame",
+                    Icon::Locate,
+                    SharedString::new_static(if self.selected == Some(node) {
+                        "Frame on canvas"
+                    } else {
+                        "Select & frame"
+                    }),
+                    None,
+                    theme.text_muted,
+                    Box::new(move |this, _, cx| {
+                        this.view_mode = ViewMode::Canvas;
+                        this.save_state();
+                        this.select(Some(node), true, true, cx);
+                    }),
+                ));
+                rows.push(item(
+                    "ctx-pin",
+                    Icon::Pin,
+                    SharedString::new_static(if pinned { "Unpin" } else { "Pin" }),
+                    Some("ctrl-d"),
+                    if pinned {
+                        theme.accent
+                    } else {
+                        theme.text_muted
+                    },
+                    Box::new(move |this, _, cx| this.toggle_pin_node(node, cx)),
+                ));
+                if let Some(sel) = self.selected
+                    && sel != node
+                {
+                    let sel_name = &self.graph.nodes[sel].name;
+                    rows.push(item(
+                        "ctx-path-to",
+                        Icon::Route,
+                        SharedString::from(format!("Path from {sel_name}")),
+                        None,
+                        theme.accent,
+                        Box::new(move |this, _, cx| this.set_path_target(node, cx)),
+                    ));
+                } else {
+                    rows.push(item(
+                        "ctx-path-from",
+                        Icon::Route,
+                        SharedString::new_static("Find path from here..."),
+                        Some("ctrl-r"),
+                        theme.text_muted,
+                        Box::new(move |this, window, cx| this.start_path_from(node, window, cx)),
+                    ));
+                }
+                rows.push(item(
+                    "ctx-chains",
+                    Icon::ListTree,
+                    SharedString::new_static("Show chains around this"),
+                    None,
+                    theme.text_muted,
+                    Box::new(move |this, _, cx| this.show_chains_around(node, cx)),
+                ));
+                rows.push(sep());
+                rows.push(item(
+                    "ctx-copy-prop",
+                    Icon::Copy,
+                    SharedString::new_static("Copy proposition"),
+                    Some("ctrl-c"),
+                    theme.text_muted,
+                    Box::new(move |this, _, cx| this.copy_node(node, cx)),
+                ));
+                rows.push(item(
+                    "ctx-copy-stmt",
+                    Icon::Copy,
+                    SharedString::new_static("Copy statement only"),
+                    None,
+                    theme.text_muted,
+                    Box::new(move |this, _, cx| this.copy_statement(node, cx)),
+                ));
+                if !n.concluded_by.is_empty() {
+                    rows.push(item(
+                        "ctx-copy-deriv",
+                        Icon::Copy,
+                        SharedString::new_static("Copy derivation"),
+                        Some("ctrl-shift-c"),
+                        theme.premise,
+                        Box::new(move |this, _, cx| this.copy_node_derivation(node, cx)),
+                    ));
+                }
+                if !n.premise_of.is_empty() {
+                    rows.push(item(
+                        "ctx-copy-cons",
+                        Icon::Copy,
+                        SharedString::new_static("Copy consequences"),
+                        None,
+                        theme.consequence,
+                        Box::new(move |this, _, cx| this.copy_node_consequences(node, cx)),
+                    ));
+                }
+                if let Some(&chat) = n.chats.first() {
+                    let chat_title = self.graph.chats[chat].display_title();
+                    rows.push(sep());
+                    rows.push(item(
+                        "ctx-filter-chat",
+                        Icon::Filter,
+                        SharedString::from(format!("Filter: {chat_title}")),
+                        None,
+                        theme.region_label(region_hue(&self.graph.chats[chat].id)),
+                        Box::new(move |this, window, cx| this.filter_chat(chat, window, cx)),
+                    ));
+                }
+            }
+            ContextMenuTarget::Chat(chat) => {
+                let title = self.graph.chats[chat].display_title();
+                rows.push(
+                    div()
+                        .px_2()
+                        .py_1()
+                        .truncate()
+                        .text_size(TEXT_XS)
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(theme.text_faint)
+                        .child(SharedString::from(title.to_string()))
+                        .into_any_element(),
+                );
+                rows.push(sep());
+                rows.push(item(
+                    "ctx-chat-filter",
+                    Icon::Filter,
+                    SharedString::new_static("Search within this chat"),
+                    None,
+                    theme.accent,
+                    Box::new(move |this, window, cx| this.filter_chat(chat, window, cx)),
+                ));
+                rows.push(item(
+                    "ctx-chat-frame",
+                    Icon::Locate,
+                    SharedString::new_static("Show chat on canvas"),
+                    None,
+                    theme.text_muted,
+                    Box::new(move |this, _, cx| {
+                        this.view_mode = ViewMode::Canvas;
+                        this.save_state();
+                        this.frame_chat(chat, cx);
+                    }),
+                ));
+                rows.push(sep());
+                rows.push(item(
+                    "ctx-expand-all",
+                    Icon::ChevronDown,
+                    SharedString::new_static("Expand all chats"),
+                    None,
+                    theme.text_muted,
+                    Box::new(|this, _, cx| this.set_all_groups_collapsed(false, cx)),
+                ));
+                rows.push(item(
+                    "ctx-collapse-all",
+                    Icon::ChevronRight,
+                    SharedString::new_static("Collapse all chats"),
+                    None,
+                    theme.text_muted,
+                    Box::new(|this, _, cx| this.set_all_groups_collapsed(true, cx)),
+                ));
+            }
+            ContextMenuTarget::Canvas => {
+                rows.push(item(
+                    "ctx-fit",
+                    Icon::Maximize,
+                    SharedString::new_static("Fit whole graph"),
+                    Some("ctrl-0"),
+                    theme.text_muted,
+                    Box::new(|this, _, cx| this.fit_all(cx)),
+                ));
+                if self.highlight.dimming {
+                    rows.push(item(
+                        "ctx-frame-hl",
+                        Icon::Locate,
+                        SharedString::new_static("Frame highlighted"),
+                        Some("shift-enter"),
+                        theme.text_muted,
+                        Box::new(|this, _, cx| this.frame_highlighted(cx)),
+                    ));
+                }
+                rows.push(sep());
+                rows.push(item(
+                    "ctx-focus",
+                    Icon::EyeOff,
+                    SharedString::new_static(if self.focus_mode {
+                        "Show unrelated nodes"
+                    } else {
+                        "Focus mode (hide unrelated)"
+                    }),
+                    Some("ctrl-h"),
+                    if self.focus_mode {
+                        theme.accent
+                    } else {
+                        theme.text_muted
+                    },
+                    Box::new(|this, _, cx| this.toggle_focus_mode(cx)),
+                ));
+                rows.push(item(
+                    "ctx-regions",
+                    Icon::Layers,
+                    SharedString::new_static(if self.show_regions {
+                        "Hide chat regions"
+                    } else {
+                        "Show chat regions"
+                    }),
+                    Some("ctrl-g"),
+                    theme.text_muted,
+                    Box::new(|this, _, cx| this.toggle_regions(cx)),
+                ));
+                rows.push(item(
+                    "ctx-reload",
+                    Icon::Refresh,
+                    SharedString::new_static("Reload from LearnHarness"),
+                    Some("f5"),
+                    theme.text_muted,
+                    Box::new(|this, _, cx| this.reload_graph(true, cx)),
+                ));
+                if self.selected.is_some() {
+                    rows.push(sep());
+                    rows.push(item(
+                        "ctx-deselect",
+                        Icon::X,
+                        SharedString::new_static("Clear selection"),
+                        Some("esc"),
+                        theme.text_muted,
+                        Box::new(|this, _, cx| this.clear_selection(cx)),
+                    ));
+                }
+            }
+        }
+
+        let panel = card(&theme)
+            .id("context-menu")
+            .absolute()
+            .w(u(width))
+            .p_1()
+            .flex()
+            .flex_col()
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .children(rows);
+        let panel = if x + width * s > vw - 8.0 {
+            panel.right(px((vw - x).max(8.0)))
+        } else {
+            panel.left(px(x))
+        };
+        let panel = if y > vh * 0.65 {
+            panel.bottom(px((vh - y).max(8.0)))
+        } else {
+            panel.top(px(y))
+        };
+
+        Some(
+            div()
+                .id("context-menu-backdrop")
+                .absolute()
+                .inset_0()
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, _: &MouseDownEvent, _, cx| {
+                        this.close_context_menu(cx);
+                        cx.stop_propagation();
+                    }),
+                )
+                .on_mouse_down(
+                    MouseButton::Right,
+                    cx.listener(|this, _: &MouseDownEvent, _, cx| {
+                        this.close_context_menu(cx);
+                        cx.stop_propagation();
+                    }),
+                )
+                .child(panel),
+        )
     }
 
     // ---- Hover preview ----
@@ -1474,7 +2460,7 @@ impl Viewer {
                     .text_size(TEXT_SM)
                     .line_height(u(18.0))
                     .text_color(theme.text_muted)
-                    .child(SharedString::from(n.statement.clone())),
+                    .child(ui::prose(&n.statement, &theme)),
             );
         // The card's height depends on the statement, so the vertical flip
         // anchors its bottom edge instead of computing a top.
@@ -1503,7 +2489,7 @@ impl Viewer {
             .and_then(|m| SystemTime::now().duration_since(m).ok())
             .map(format_age)
             .unwrap_or_else(|| "unknown".into());
-        let legend = |color: gpui::Rgba, text: &'static str| {
+        let legend = |color: Hsla, text: &'static str| {
             div()
                 .flex_none()
                 .flex()
@@ -1538,10 +2524,20 @@ impl Viewer {
                 &self.fonts,
             ))
             .when(free >= 640.0, |d| {
-                d.child(legend(theme.selected, "selected"))
-                    .child(legend(theme.premise, "derivation"))
-                    .child(legend(theme.consequence, "supports"))
-                    .child(div().flex_none().w(px(1.0)).h(u(14.0)).bg(theme.border))
+                let d = if self.path.is_some() {
+                    d.child(legend(theme.selected, "start"))
+                        .child(legend(theme.accent, "path"))
+                } else if self.searching() && self.selected.is_none() {
+                    d.child(legend(theme.matched, "match"))
+                } else {
+                    d.child(legend(theme.selected, "selected"))
+                        .child(legend(theme.premise, "derivation"))
+                        .child(legend(theme.consequence, "supports"))
+                };
+                d.child(div().flex_none().w(px(1.0)).h(u(14.0)).bg(theme.border))
+            })
+            .when(self.focus_mode && self.view_mode == ViewMode::Canvas, |d| {
+                d.child(tag("focus", &theme))
             })
             .child(div().min_w_0().truncate().child(stats))
             .when_some(self.flash.clone(), |d, flash| {
@@ -1588,8 +2584,15 @@ impl Render for Viewer {
         }
         let theme = self.theme;
         let canvas = self.render_canvas(window, cx);
+        let chains = (self.view_mode == ViewMode::Chains).then(|| self.render_chains_view(cx));
+        let compare = (self.view_mode == ViewMode::Compare).then(|| self.render_compare_view(cx));
         let sidebar = self.render_sidebar(window, cx);
         let detail = self.render_detail(window, cx);
+        let help = self.help_open.then(|| self.render_help(window, cx));
+        let hover_preview = (self.view_mode == ViewMode::Canvas && self.context_menu.is_none())
+            .then(|| self.render_hover_preview(window))
+            .flatten();
+        let context_menu = self.render_context_menu(window, cx);
         let empty = self.graph.nodes.is_empty().then(|| {
             div()
                 .absolute()
@@ -1629,18 +2632,20 @@ impl Render for Viewer {
             .track_focus(&self.root_focus)
             .on_key_down(cx.listener(Self::on_key_down))
             .child(canvas)
+            .children(chains)
+            .children(compare)
             .child(self.render_status(window))
             .child(sidebar)
             .child(self.render_toolbar(cx))
             .children(detail)
             .children(empty)
-            // Last, so it draws over the panels; it takes no pointer input.
-            .children(self.render_hover_preview(window))
+            // Over the panels; takes no pointer input.
+            .children(hover_preview)
+            .children(context_menu)
+            .children(help)
     }
 }
 
-/// Returns a section of the detail card: an uppercase heading with an
-/// optional count and an optional control on the right.
 fn section(
     title: &'static str,
     count: Option<usize>,
@@ -1662,7 +2667,6 @@ fn section(
     )
 }
 
-/// Returns an inset block for grouping related rows inside a card.
 fn inset_block(theme: &Theme) -> Div {
     div()
         .flex()
@@ -1674,7 +2678,6 @@ fn inset_block(theme: &Theme) -> Div {
         .bg(with_alpha(theme.field, 0.6))
 }
 
-/// Returns a line of de-emphasized explanatory text.
 fn muted(text: &'static str, theme: &Theme) -> Div {
     div()
         .text_size(TEXT_SM)
@@ -1682,7 +2685,6 @@ fn muted(text: &'static str, theme: &Theme) -> Div {
         .child(text)
 }
 
-/// Returns a small outlined tag, such as the "seen" marker in the tree.
 fn tag(text: &'static str, theme: &Theme) -> Div {
     div()
         .flex_none()

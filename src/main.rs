@@ -16,16 +16,18 @@ use chainview::ui::Fonts;
 use chainview::viewer::Viewer;
 
 const USAGE: &str = "\
-usage: chainview [--check] [PATH]
+usage: chainview [--check | --dump] [PATH]
 
 PATH may be the LearnHarness `graph` directory, its parent data directory,
 or a directory containing `data/graph`. Without PATH, LH_DATA_DIR and the
 desktop app's user-data directory are searched.
 
-  --check   load the graph, print statistics and search timings, then exit";
+  --check   load the graph, print statistics and search timings, then exit
+  --dump    write the entire graph as a standalone Markdown reference and exit";
 
 fn main() -> ExitCode {
     let mut check = false;
+    let mut dump = false;
     let mut path: Option<PathBuf> = None;
     for arg in std::env::args_os().skip(1) {
         match arg.to_str() {
@@ -34,6 +36,7 @@ fn main() -> ExitCode {
                 return ExitCode::SUCCESS;
             }
             Some("--check") => check = true,
+            Some("--dump") => dump = true,
             _ if path.is_none() => path = Some(PathBuf::from(arg)),
             _ => {
                 eprintln!("{USAGE}");
@@ -59,6 +62,13 @@ fn main() -> ExitCode {
     };
     let load_time = start.elapsed();
 
+    if dump {
+        use std::io::Write as _;
+        let _ = std::io::stdout()
+            .lock()
+            .write_all(chainview::export::dump_markdown(&graph).as_bytes());
+        return ExitCode::SUCCESS;
+    }
     if check {
         run_check(&graph, load_time);
         return ExitCode::SUCCESS;
@@ -67,8 +77,7 @@ fn main() -> ExitCode {
     gpui_platform::application()
         .with_assets(Assets)
         .run(move |cx: &mut App| {
-            // A missing title font is cosmetic: titles fall back to the
-            // default face, so report it and carry on.
+            // Fall back to the default face if the bundled title font fails to register.
             if let Err(e) = cx.text_system().add_fonts(vec![Cow::Borrowed(TITLE_FONT)]) {
                 eprintln!("chainview: could not load the title font: {e:#}");
             }
@@ -177,7 +186,6 @@ fn run_check(graph: &Graph, load_time: Duration) {
     for q in &probes {
         let start = Instant::now();
         let hits = index.query(graph, q);
-        // Keep the optimizer from discarding the query as unused.
         std::hint::black_box(hits);
         let ms = start.elapsed().as_secs_f64() * 1000.0;
         worst = worst.max(ms);

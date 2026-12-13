@@ -20,7 +20,7 @@ use std::collections::VecDeque;
 
 use gpui::{
     App, BorderStyle, Bounds, ContentMask, FillOptions, FillRule, Hsla, PathBuilder, PathStyle,
-    Pixels, Point, TextAlign, TextRun, Window, point, px, quad, size,
+    Pixels, Point, ShapedLine, TextAlign, TextRun, Window, point, px, quad, size,
 };
 
 use crate::data::{Graph, PathStep};
@@ -216,12 +216,34 @@ impl Camera {
     }
 }
 
-/// Returns the center of `canvas` in screen coordinates.
 fn canvas_center(canvas: &Bounds<Pixels>) -> [f32; 2] {
     [
         f32::from(canvas.origin.x) + f32::from(canvas.size.width) / 2.0,
         f32::from(canvas.origin.y) + f32::from(canvas.size.height) / 2.0,
     ]
+}
+
+#[derive(Clone, Copy)]
+struct Projection {
+    ox: f32,
+    oy: f32,
+    zoom: f32,
+}
+
+impl Projection {
+    fn new(camera: Camera, canvas: &Bounds<Pixels>) -> Self {
+        let c = canvas_center(canvas);
+        Self {
+            ox: c[0] - camera.center[0] * camera.zoom,
+            oy: c[1] - camera.center[1] * camera.zoom,
+            zoom: camera.zoom,
+        }
+    }
+
+    #[inline]
+    fn map(self, p: [f32; 2]) -> [f32; 2] {
+        [self.ox + p[0] * self.zoom, self.oy + p[1] * self.zoom]
+    }
 }
 
 /// How a node or chain relates to the selected node.
@@ -239,13 +261,16 @@ pub enum Role {
     /// On the path from the selected node to a chosen target (see
     /// [`Highlight::path`]).
     Path,
+    /// Matches the active search query (see [`Highlight::search`]).
+    SearchMatch,
 }
 
 /// The role of every node and chain relative to the current selection.
-#[derive(Default)]
 pub struct Highlight {
     /// Index of the selected node, if any.
     pub selected: Option<usize>,
+    /// Whether elements with [`Role::None`] are dimmed (or hidden in focus mode).
+    pub dimming: bool,
     /// Role of each node, indexed like [`Graph::nodes`].
     pub nodes: Vec<Role>,
     /// Role of each chain, indexed like [`Graph::chains`].
@@ -275,6 +300,7 @@ impl Highlight {
         let Some(sel) = selected else {
             return Self {
                 selected,
+                dimming: false,
                 nodes,
                 chains,
             };
@@ -312,6 +338,7 @@ impl Highlight {
 
         Self {
             selected,
+            dimming: true,
             nodes,
             chains,
         }
@@ -338,15 +365,38 @@ impl Highlight {
         }
         Self {
             selected: Some(from),
+            dimming: true,
             nodes,
             chains,
         }
     }
 
-    /// Returns whether a node is selected, meaning unrelated elements are
-    /// drawn dimmed.
-    fn active(&self) -> bool {
-        self.selected.is_some()
+    /// Marks every node in `matched` (and chains connecting matched nodes) as
+    /// [`Role::SearchMatch`], dimming everything else.
+    pub fn search(graph: &Graph, matched: &[usize]) -> Self {
+        let mut nodes = vec![Role::None; graph.nodes.len()];
+        let mut chains = vec![Role::None; graph.chains.len()];
+        for &ix in matched {
+            if ix < nodes.len() {
+                nodes[ix] = Role::SearchMatch;
+            }
+        }
+        for (ci, chain) in graph.chains.iter().enumerate() {
+            if nodes[chain.conclusion] == Role::SearchMatch
+                && chain
+                    .premises
+                    .iter()
+                    .any(|&p| nodes[p] == Role::SearchMatch)
+            {
+                chains[ci] = Role::SearchMatch;
+            }
+        }
+        Self {
+            selected: None,
+            dimming: true,
+            nodes,
+            chains,
+        }
     }
 }
 
@@ -425,7 +475,11 @@ impl Regions {
                 let center = points
                     .iter()
                     .fold([0.0f32; 2], |acc, p| [acc[0] + p[0] / k, acc[1] + p[1] / k]);
-                let extent = points.iter().map(|p| dist(*p, center)).fold(0.0, f32::max);
+                let extent = points
+                    .iter()
+                    .map(|p| dist_sq(*p, center))
+                    .fold(0.0, f32::max)
+                    .sqrt();
                 let (body, halo) = trace_blob(&points, bump_width(&points));
                 let mut min = [f32::INFINITY; 2];
                 let mut max = [f32::NEG_INFINITY; 2];
@@ -449,27 +503,56 @@ impl Regions {
         Self { regions }
     }
 
-    /// Returns the region of chat `chat`, if it has one.
-    pub fn get(&self, chat: usize) -> Option<&Region> {
-        self.regions.iter().find(|r| r.chat == chat)
+    /// Returns the chat index of the smallest region whose body contains world
+    /// point `p`, if any.
+    pub fn hit_test(&self, p: [f32; 2]) -> Option<usize> {
+        self.regions
+            .iter()
+            .filter(|r| {
+                let (min, max) = r.bounds;
+                p[0] >= min[0]
+                    && p[0] <= max[0]
+                    && p[1] >= min[1]
+                    && p[1] <= max[1]
+                    && r.body.iter().any(|poly| point_in_polygon(p, poly))
+            })
+            .min_by(|a, b| a.extent.total_cmp(&b.extent))
+            .map(|r| r.chat)
     }
 }
 
-/// Returns the distance between `a` and `b`.
-fn dist(a: [f32; 2], b: [f32; 2]) -> f32 {
-    ((a[0] - b[0]).powi(2) + (a[1] - b[1]).powi(2)).sqrt()
+fn point_in_polygon(p: [f32; 2], poly: &[[f32; 2]]) -> bool {
+    let n = poly.len();
+    if n < 3 {
+        return false;
+    }
+    let mut inside = false;
+    let mut j = n - 1;
+    for i in 0..n {
+        let a = poly[i];
+        let b = poly[j];
+        if ((a[1] > p[1]) != (b[1] > p[1]))
+            && (p[0] < (b[0] - a[0]) * (p[1] - a[1]) / (b[1] - a[1]) + a[0])
+        {
+            inside = !inside;
+        }
+        j = i;
+    }
+    inside
 }
 
-/// Returns the standard deviation, in world units, of the Gaussian bump
-/// placed on each of `points`.
-///
-/// Two bumps merge into one blob when their nodes are less than about 3.4
-/// widths apart, so the width is set from the median distance from each
-/// point to its nearest neighbor: typical neighbors merge, outliers stay
-/// separate. It never drops below 20 world units, LearnHarness's region
-/// dilation, so tight clusters still get a visible margin.
+#[inline]
+fn dist_sq(a: [f32; 2], b: [f32; 2]) -> f32 {
+    let dx = a[0] - b[0];
+    let dy = a[1] - b[1];
+    dx * dx + dy * dy
+}
+
+// Two bumps merge when closer than ~3.4 sigma, so scaling by the median
+// nearest-neighbor distance merges clusters while leaving outliers separate.
+// Clamped at 20 world units (LearnHarness's region dilation).
 fn bump_width(points: &[[f32; 2]]) -> f32 {
-    let mut nearest: Vec<f32> = points
+    let mut nearest_sq: Vec<f32> = points
         .iter()
         .enumerate()
         .map(|(i, &p)| {
@@ -477,56 +560,66 @@ fn bump_width(points: &[[f32; 2]]) -> f32 {
                 .iter()
                 .enumerate()
                 .filter(|&(j, _)| j != i)
-                .map(|(_, &q)| dist(p, q))
+                .map(|(_, &q)| dist_sq(p, q))
                 .fold(f32::INFINITY, f32::min)
         })
         .filter(|d| d.is_finite())
         .collect();
-    if nearest.is_empty() {
+    if nearest_sq.is_empty() {
         return 30.0;
     }
-    let mid = nearest.len() / 2;
-    let median = *nearest.select_nth_unstable_by(mid, |a, b| a.total_cmp(b)).1;
+    let mid = nearest_sq.len() / 2;
+    let median = nearest_sq
+        .select_nth_unstable_by(mid, |a, b| a.total_cmp(b))
+        .1
+        .sqrt();
     (median * 0.75).max(20.0)
 }
 
 /// Closed outlines in world coordinates, one point list per outline.
 pub type Outlines = Vec<Vec<[f32; 2]>>;
 
-/// Traces the body and halo outlines of the blob around `points`, whose
-/// bumps have standard deviation `sigma`. Returns `(body, halo)`.
 fn trace_blob(points: &[[f32; 2]], sigma: f32) -> (Outlines, Outlines) {
     let field = Field::sample(points, sigma);
     let mut body = field.mask(BODY_LEVEL);
-    field.close(&mut body, CLOSE_RADIUS * sigma / field.cell);
-    let halo = field.dilate(&body, HALO_MARGIN * sigma / field.cell);
-    // One round of corner cutting is enough at this grid resolution; a
-    // second doubles the points for no visible gain.
+    let mut dist_buf = Vec::new();
+    field.close(&mut body, CLOSE_RADIUS * sigma / field.cell, &mut dist_buf);
+    let halo = field.dilate(&body, HALO_MARGIN * sigma / field.cell, &mut dist_buf);
+    // One Chaikin pass suffices at this grid resolution; a second doubles vertex count for no gain.
     let smooth = |loops: Outlines| -> Outlines { loops.into_iter().map(|l| chaikin(&l)).collect() };
-    (smooth(field.outline(&body)), smooth(field.outline(&halo)))
+    let mut blur_tmp = Vec::new();
+    let mut links = vec![[CONTOUR_EMPTY; 2]; field.cols * field.rows * 2];
+    let mut touched = Vec::new();
+    let body_out = smooth(field.outline(
+        &body,
+        &mut dist_buf,
+        &mut blur_tmp,
+        &mut links,
+        &mut touched,
+    ));
+    let halo_out = smooth(field.outline(
+        &halo,
+        &mut dist_buf,
+        &mut blur_tmp,
+        &mut links,
+        &mut touched,
+    ));
+    (body_out, halo_out)
 }
 
-/// A density field sampled on a regular grid.
+const CONTOUR_EMPTY: u32 = u32::MAX;
+
 struct Field {
-    /// World position of sample `(0, 0)`.
     origin: [f32; 2],
-    /// World distance between neighboring samples.
     cell: f32,
-    /// Samples per row.
     cols: usize,
-    /// Number of rows.
     rows: usize,
-    /// Row-major samples.
     values: Vec<f32>,
 }
 
 impl Field {
-    /// Samples the sum of Gaussian bumps of standard deviation `sigma`
-    /// centered on `points`.
-    ///
-    /// The grid extends 6 `sigma` beyond the points on every side: room for
-    /// the body (1.2), the closing's growth (2.5) and the halo (0.8) with
-    /// margin to spare, so every outline closes inside the grid.
+    // 6-sigma padding leaves room for the body (1.2), closing (2.5), and halo (0.8)
+    // so every outline closes strictly inside the grid.
     fn sample(points: &[[f32; 2]], sigma: f32) -> Self {
         let pad = sigma * 6.0;
         let mut min = [f32::INFINITY; 2];
@@ -538,8 +631,7 @@ impl Field {
             }
         }
         let longest = (max[0] - min[0]).max(max[1] - min[1]);
-        // About 100 cells along the longer side, but never coarser than a
-        // third of a bump, or small blobs come out as polygons.
+        // Cap cell size at sigma / 3 so small blobs stay rounded instead of polygonal.
         let cell = (longest / 100.0).min(sigma / 3.0);
         let cols = ((max[0] - min[0]) / cell).ceil() as usize + 1;
         let rows = ((max[1] - min[1]) / cell).ceil() as usize + 1;
@@ -547,14 +639,26 @@ impl Field {
         let inv = 1.0 / (2.0 * sigma * sigma);
         // Beyond 3.5 sigma a bump is below 0.25% of its peak.
         let reach = (sigma * 3.5 / cell).ceil() as isize;
+        let mut ex = Vec::with_capacity((2 * reach + 1) as usize);
         for p in points {
             let cx = ((p[0] - min[0]) / cell).round() as isize;
             let cy = ((p[1] - min[1]) / cell).round() as isize;
-            for y in (cy - reach).max(0)..=(cy + reach).min(rows as isize - 1) {
-                for x in (cx - reach).max(0)..=(cx + reach).min(cols as isize - 1) {
-                    let wx = min[0] + x as f32 * cell - p[0];
-                    let wy = min[1] + y as f32 * cell - p[1];
-                    values[y as usize * cols + x as usize] += (-(wx * wx + wy * wy) * inv).exp();
+            let x0 = (cx - reach).max(0) as usize;
+            let x1 = (cx + reach).min(cols as isize - 1) as usize;
+            let y0 = (cy - reach).max(0) as usize;
+            let y1 = (cy + reach).min(rows as isize - 1) as usize;
+            // Factor the 2D Gaussian into exp(-wx^2 * inv) * exp(-wy^2 * inv).
+            ex.clear();
+            for x in x0..=x1 {
+                let wx = min[0] + x as f32 * cell - p[0];
+                ex.push((-wx * wx * inv).exp());
+            }
+            for y in y0..=y1 {
+                let wy = min[1] + y as f32 * cell - p[1];
+                let ey = (-wy * wy * inv).exp();
+                let row = &mut values[y * cols + x0..=y * cols + x1];
+                for (v, &e) in row.iter_mut().zip(&ex) {
+                    *v += ey * e;
                 }
             }
         }
@@ -567,177 +671,214 @@ impl Field {
         }
     }
 
-    fn at(&self, x: usize, y: usize) -> f32 {
-        self.values[y * self.cols + x]
-    }
-
-    /// Returns which samples are at or above `level`.
     fn mask(&self, level: f32) -> Vec<bool> {
         self.values.iter().map(|&v| v >= level).collect()
     }
 
-    /// Returns, for each sample, the distance in cells to the nearest sample
-    /// where `mask` equals `target`.
-    ///
-    /// This is a two-pass chamfer transform with steps of 1 and sqrt(2),
-    /// which overestimates true distances by at most about 8% and runs in
-    /// time linear in the number of samples.
-    fn distance_to(&self, mask: &[bool], target: bool) -> Vec<f32> {
+    // Two-pass chamfer transform (1, sqrt(2)), overestimating Euclidean distance by <= ~8%.
+    fn distance_to(&self, mask: &[bool], target: bool, d: &mut Vec<f32>) {
         const DIAG: f32 = std::f32::consts::SQRT_2;
         let (cols, rows) = (self.cols, self.rows);
-        let mut d: Vec<f32> = mask
-            .iter()
-            .map(|&m| if m == target { 0.0 } else { f32::INFINITY })
-            .collect();
-        for y in 0..rows {
-            for x in 0..cols {
-                let i = y * cols + x;
-                let mut best = d[i];
-                if x > 0 {
-                    best = best.min(d[i - 1] + 1.0);
+        d.clear();
+        d.extend(
+            mask.iter()
+                .map(|&m| if m == target { 0.0 } else { f32::INFINITY }),
+        );
+        if cols == 0 || rows == 0 {
+            return;
+        }
+        // Forward pass: row 0, then remaining rows with split slices to keep inner loop branchless.
+        for x in 1..cols {
+            d[x] = d[x].min(d[x - 1] + 1.0);
+        }
+        for y in 1..rows {
+            let (above, rest) = d.split_at_mut(y * cols);
+            let prev = &above[(y - 1) * cols..];
+            let curr = &mut rest[..cols];
+            curr[0] = curr[0].min(prev[0] + 1.0);
+            if cols > 1 {
+                curr[0] = curr[0].min(prev[1] + DIAG);
+                for x in 1..cols - 1 {
+                    curr[x] = curr[x]
+                        .min(curr[x - 1] + 1.0)
+                        .min(prev[x] + 1.0)
+                        .min(prev[x - 1] + DIAG)
+                        .min(prev[x + 1] + DIAG);
                 }
-                if y > 0 {
-                    best = best.min(d[i - cols] + 1.0);
-                    if x > 0 {
-                        best = best.min(d[i - cols - 1] + DIAG);
-                    }
-                    if x + 1 < cols {
-                        best = best.min(d[i - cols + 1] + DIAG);
-                    }
-                }
-                d[i] = best;
+                let last = cols - 1;
+                curr[last] = curr[last]
+                    .min(curr[last - 1] + 1.0)
+                    .min(prev[last] + 1.0)
+                    .min(prev[last - 1] + DIAG);
             }
         }
-        for y in (0..rows).rev() {
-            for x in (0..cols).rev() {
-                let i = y * cols + x;
-                let mut best = d[i];
-                if x + 1 < cols {
-                    best = best.min(d[i + 1] + 1.0);
+        // Backward pass.
+        let last_row = (rows - 1) * cols;
+        for x in (0..cols - 1).rev() {
+            d[last_row + x] = d[last_row + x].min(d[last_row + x + 1] + 1.0);
+        }
+        for y in (0..rows - 1).rev() {
+            let (top, below) = d.split_at_mut((y + 1) * cols);
+            let curr = &mut top[y * cols..];
+            let next = &below[..cols];
+            let last = cols - 1;
+            curr[last] = curr[last].min(next[last] + 1.0);
+            if cols > 1 {
+                curr[last] = curr[last].min(next[last - 1] + DIAG);
+                for x in (1..last).rev() {
+                    curr[x] = curr[x]
+                        .min(curr[x + 1] + 1.0)
+                        .min(next[x] + 1.0)
+                        .min(next[x + 1] + DIAG)
+                        .min(next[x - 1] + DIAG);
                 }
-                if y + 1 < rows {
-                    best = best.min(d[i + cols] + 1.0);
-                    if x + 1 < cols {
-                        best = best.min(d[i + cols + 1] + DIAG);
-                    }
-                    if x > 0 {
-                        best = best.min(d[i + cols - 1] + DIAG);
-                    }
-                }
-                d[i] = best;
+                curr[0] = curr[0]
+                    .min(curr[1] + 1.0)
+                    .min(next[0] + 1.0)
+                    .min(next[1] + DIAG);
             }
         }
-        d
     }
 
-    /// Returns `mask` grown outward by `radius` cells.
-    fn dilate(&self, mask: &[bool], radius: f32) -> Vec<bool> {
-        self.distance_to(mask, true)
-            .into_iter()
-            .map(|d| d <= radius)
-            .collect()
+    fn dilate(&self, mask: &[bool], radius: f32, dist_buf: &mut Vec<f32>) -> Vec<bool> {
+        self.distance_to(mask, true, dist_buf);
+        dist_buf.iter().map(|&d| d <= radius).collect()
     }
 
-    /// Closes `mask` in place with a disc of `radius` cells, and fills its
-    /// holes.
-    ///
-    /// Closing grows the shape by `radius`, then shrinks it back by the
-    /// same amount: the outline returns to where it was except across gaps
-    /// and bays narrower than twice `radius`, which stay filled. Holes are
-    /// filled while the shape is grown, so even large ones are removed.
-    fn close(&self, mask: &mut [bool], radius: f32) {
-        let mut grown = self.dilate(mask, radius);
-        self.fill_holes(&mut grown);
-        let to_outside = self.distance_to(&grown, false);
-        for (m, d) in mask.iter_mut().zip(to_outside) {
-            // Keeping the original samples guards against the chamfer
-            // transform's rounding eroding thin parts away entirely.
+    // Morphological closing plus hole filling: bridges gaps narrower than 2 * radius.
+    fn close(&self, mask: &mut [bool], radius: f32, dist_buf: &mut Vec<f32>) {
+        let mut outside = Vec::new();
+        let mut stack = Vec::new();
+        let mut grown = self.dilate(mask, radius, dist_buf);
+        self.fill_holes(&mut grown, &mut outside, &mut stack);
+        self.distance_to(&grown, false, dist_buf);
+        for (m, &d) in mask.iter_mut().zip(dist_buf.iter()) {
+            // Retain original samples so chamfer rounding cannot erode thin features away.
             *m = *m || d > radius;
         }
-        self.fill_holes(mask);
+        self.fill_holes(mask, &mut outside, &mut stack);
     }
 
-    /// Sets every sample of `mask` that is unset and cannot reach the grid's
-    /// border through unset samples.
-    fn fill_holes(&self, mask: &mut [bool]) {
+    fn fill_holes(&self, mask: &mut [bool], outside: &mut Vec<bool>, stack: &mut Vec<usize>) {
         let (cols, rows) = (self.cols, self.rows);
-        let mut outside = vec![false; mask.len()];
-        let mut stack: Vec<usize> = (0..cols)
-            .flat_map(|x| [x, (rows - 1) * cols + x])
-            .chain((0..rows).flat_map(|y| [y * cols, y * cols + cols - 1]))
-            .filter(|&i| !mask[i])
-            .collect();
-        while let Some(i) = stack.pop() {
-            if outside[i] || mask[i] {
-                continue;
-            }
-            outside[i] = true;
-            let (x, y) = (i % cols, i / cols);
-            if x > 0 {
-                stack.push(i - 1);
-            }
-            if x + 1 < cols {
-                stack.push(i + 1);
-            }
-            if y > 0 {
-                stack.push(i - cols);
-            }
-            if y + 1 < rows {
-                stack.push(i + cols);
+        outside.clear();
+        outside.resize(mask.len(), false);
+        stack.clear();
+        #[inline]
+        fn seed(i: usize, mask: &[bool], outside: &mut [bool], stack: &mut Vec<usize>) {
+            if !mask[i] && !outside[i] {
+                outside[i] = true;
+                stack.push(i);
             }
         }
-        for (m, o) in mask.iter_mut().zip(outside) {
+        for x in 0..cols {
+            seed(x, mask, outside, stack);
+            seed((rows - 1) * cols + x, mask, outside, stack);
+        }
+        for y in 1..rows.saturating_sub(1) {
+            seed(y * cols, mask, outside, stack);
+            seed(y * cols + cols - 1, mask, outside, stack);
+        }
+        while let Some(i) = stack.pop() {
+            let (x, y) = (i % cols, i / cols);
+            if x > 0 {
+                seed(i - 1, mask, outside, stack);
+            }
+            if x + 1 < cols {
+                seed(i + 1, mask, outside, stack);
+            }
+            if y > 0 {
+                seed(i - cols, mask, outside, stack);
+            }
+            if y + 1 < rows {
+                seed(i + cols, mask, outside, stack);
+            }
+        }
+        for (m, &o) in mask.iter_mut().zip(outside.iter()) {
             *m = !o;
         }
     }
 
-    /// Traces the outlines of `mask`.
-    ///
-    /// The mask is softened with two passes of a 3x3 box blur and traced at
-    /// half height, so the outline runs smoothly between samples instead of
-    /// following the grid's staircase.
-    fn outline(&self, mask: &[bool]) -> Vec<Vec<[f32; 2]>> {
+    // Two 3x3 box-blur passes soften the binary mask before marching squares so
+    // contours interpolate smoothly instead of stair-stepping along grid lines.
+    fn outline(
+        &self,
+        mask: &[bool],
+        values: &mut Vec<f32>,
+        tmp: &mut Vec<f32>,
+        links: &mut [[u32; 2]],
+        touched: &mut Vec<u32>,
+    ) -> Vec<Vec<[f32; 2]>> {
         let (cols, rows) = (self.cols, self.rows);
-        let mut values: Vec<f32> = mask.iter().map(|&m| f32::from(u8::from(m))).collect();
+        values.clear();
+        values.extend(mask.iter().map(|&m| f32::from(u8::from(m))));
+        tmp.resize(values.len(), 0.0);
         for _ in 0..2 {
-            let mut next = vec![0.0f32; values.len()];
-            for y in 0..rows {
-                for x in 0..cols {
-                    let mut sum = 0.0;
-                    let mut n = 0.0;
-                    for ny in y.saturating_sub(1)..=(y + 1).min(rows - 1) {
-                        for nx in x.saturating_sub(1)..=(x + 1).min(cols - 1) {
-                            sum += values[ny * cols + nx];
-                            n += 1.0;
-                        }
+            // Separable 3x3 box blur: 1D horizontal then 1D vertical average.
+            if cols == 1 {
+                tmp.copy_from_slice(values);
+            } else {
+                for y in 0..rows {
+                    let src = &values[y * cols..(y + 1) * cols];
+                    let dst = &mut tmp[y * cols..(y + 1) * cols];
+                    dst[0] = (src[0] + src[1]) * 0.5;
+                    for x in 1..cols - 1 {
+                        dst[x] = (src[x - 1] + src[x] + src[x + 1]) * (1.0 / 3.0);
                     }
-                    next[y * cols + x] = sum / n;
+                    dst[cols - 1] = (src[cols - 2] + src[cols - 1]) * 0.5;
                 }
             }
-            values = next;
+            if rows == 1 {
+                values.copy_from_slice(tmp);
+            } else {
+                for x in 0..cols {
+                    values[x] = (tmp[x] + tmp[cols + x]) * 0.5;
+                }
+                for y in 1..rows - 1 {
+                    let prev = &tmp[(y - 1) * cols..y * cols];
+                    let curr = &tmp[y * cols..(y + 1) * cols];
+                    let next = &tmp[(y + 1) * cols..(y + 2) * cols];
+                    let dst = &mut values[y * cols..(y + 1) * cols];
+                    for x in 0..cols {
+                        dst[x] = (prev[x] + curr[x] + next[x]) * (1.0 / 3.0);
+                    }
+                }
+                let last = (rows - 1) * cols;
+                for x in 0..cols {
+                    values[last + x] = (tmp[last - cols + x] + tmp[last + x]) * 0.5;
+                }
+            }
         }
-        Field {
-            origin: self.origin,
-            cell: self.cell,
-            cols,
-            rows,
-            values,
-        }
-        .contours(0.5)
+        self.contours_with(values, 0.5, links, touched)
     }
 
-    /// Traces the closed outlines where the field crosses `level`, using
-    /// marching squares with linear interpolation along cell edges.
+    #[cfg(test)]
     fn contours(&self, level: f32) -> Vec<Vec<[f32; 2]>> {
-        use std::collections::HashMap;
+        let mut links = vec![[CONTOUR_EMPTY; 2]; self.cols * self.rows * 2];
+        let mut touched = Vec::new();
+        self.contours_with(&self.values, level, &mut links, &mut touched)
+    }
 
-        // A crossing is identified by the grid edge it lies on: the sample
-        // it starts from and whether the edge runs right or down. Adjacent
-        // cells see the same edge, which is what links their segments.
-        type Edge = (usize, usize, bool);
-        let crossing = |(x, y, horizontal): Edge| -> [f32; 2] {
+    // Marching squares with linear edge interpolation. `links` must be filled with
+    // `CONTOUR_EMPTY` on entry and is restored to that state before returning.
+    fn contours_with(
+        &self,
+        values: &[f32],
+        level: f32,
+        links: &mut [[u32; 2]],
+        touched: &mut Vec<u32>,
+    ) -> Vec<Vec<[f32; 2]>> {
+        let cols = self.cols;
+        let edge_id = |x: usize, y: usize, horizontal: bool| -> u32 {
+            (((y * cols + x) << 1) | usize::from(horizontal)) as u32
+        };
+        let crossing = |id: u32| -> [f32; 2] {
+            let horizontal = (id & 1) != 0;
+            let cell_ix = (id >> 1) as usize;
+            let (x, y) = (cell_ix % cols, cell_ix / cols);
             let (x2, y2) = if horizontal { (x + 1, y) } else { (x, y + 1) };
-            let (a, b) = (self.at(x, y), self.at(x2, y2));
+            let a = values[cell_ix];
+            let b = values[y2 * cols + x2];
             let t = ((level - a) / (b - a)).clamp(0.0, 1.0);
             [
                 self.origin[0] + (x as f32 + (x2 - x) as f32 * t) * self.cell,
@@ -745,74 +886,85 @@ impl Field {
             ]
         };
 
-        let mut links: HashMap<Edge, Vec<Edge>> = HashMap::new();
-        let mut link = |a: Edge, b: Edge| {
-            links.entry(a).or_default().push(b);
-            links.entry(b).or_default().push(a);
+        touched.clear();
+        let mut link = |a: u32, b: u32| {
+            for (u, v) in [(a, b), (b, a)] {
+                let slot = &mut links[u as usize];
+                if slot[0] == CONTOUR_EMPTY {
+                    slot[0] = v;
+                    touched.push(u);
+                } else {
+                    slot[1] = v;
+                }
+            }
         };
         for y in 0..self.rows - 1 {
-            for x in 0..self.cols - 1 {
-                let tl = self.at(x, y) >= level;
-                let tr = self.at(x + 1, y) >= level;
-                let br = self.at(x + 1, y + 1) >= level;
-                let bl = self.at(x, y + 1) >= level;
-                let top = (x, y, true);
-                let bottom = (x, y + 1, true);
-                let left = (x, y, false);
-                let right = (x + 1, y, false);
+            let r0 = &values[y * cols..(y + 1) * cols];
+            let r1 = &values[(y + 1) * cols..(y + 2) * cols];
+            let mut tl = r0[0] >= level;
+            let mut bl = r1[0] >= level;
+            for x in 0..cols - 1 {
+                let tr = r0[x + 1] >= level;
+                let br = r1[x + 1] >= level;
                 let case = (tl as u8) << 3 | (tr as u8) << 2 | (br as u8) << 1 | bl as u8;
-                match case {
-                    0 | 15 => {}
-                    1 | 14 => link(left, bottom),
-                    2 | 13 => link(bottom, right),
-                    3 | 12 => link(left, right),
-                    4 | 11 => link(top, right),
-                    6 | 9 => link(top, bottom),
-                    7 | 8 => link(left, top),
-                    // Saddles: two opposite corners are inside. The cell's
-                    // average decides whether the inside corners connect
-                    // through the middle.
-                    5 | 10 => {
-                        let mean = (self.at(x, y)
-                            + self.at(x + 1, y)
-                            + self.at(x + 1, y + 1)
-                            + self.at(x, y + 1))
-                            / 4.0;
-                        if (mean >= level) == (case == 5) {
-                            link(left, top);
-                            link(bottom, right);
-                        } else {
-                            link(top, right);
-                            link(left, bottom);
+                if case != 0 && case != 15 {
+                    let top = edge_id(x, y, true);
+                    let bottom = edge_id(x, y + 1, true);
+                    let left = edge_id(x, y, false);
+                    let right = edge_id(x + 1, y, false);
+                    match case {
+                        1 | 14 => link(left, bottom),
+                        2 | 13 => link(bottom, right),
+                        3 | 12 => link(left, right),
+                        4 | 11 => link(top, right),
+                        6 | 9 => link(top, bottom),
+                        7 | 8 => link(left, top),
+                        // Disambiguate saddles using the cell mean.
+                        5 | 10 => {
+                            let mean = (r0[x] + r0[x + 1] + r1[x + 1] + r1[x]) * 0.25;
+                            if (mean >= level) == (case == 5) {
+                                link(left, top);
+                                link(bottom, right);
+                            } else {
+                                link(top, right);
+                                link(left, bottom);
+                            }
                         }
+                        _ => unreachable!("four corner bits"),
                     }
-                    _ => unreachable!("four corner bits"),
                 }
+                tl = tr;
+                bl = br;
             }
         }
 
-        // INVARIANT: every crossing has exactly two links, since the grid's
-        // border is below the level (see `sample`), so walking from any
-        // crossing returns to it.
+        // Grid borders are below `level` (see `sample`), so every crossing has
+        // degree 2 and every component is a closed loop.
         let mut loops = Vec::new();
-        let mut seen: std::collections::HashSet<Edge> = std::collections::HashSet::new();
-        let mut starts: Vec<Edge> = links.keys().copied().collect();
-        starts.sort_unstable();
-        for start in starts {
-            if !seen.insert(start) {
+        for &start in touched.iter() {
+            let slot = &mut links[start as usize];
+            if slot[0] == CONTOUR_EMPTY {
                 continue;
             }
+            let first = slot[0];
+            *slot = [CONTOUR_EMPTY, CONTOUR_EMPTY];
             let mut outline = vec![crossing(start)];
             let mut prev = start;
-            let mut cur = links[&start][0];
-            while cur != start && seen.insert(cur) {
-                outline.push(crossing(cur));
-                let next = links[&cur].iter().copied().find(|&e| e != prev);
-                prev = cur;
-                match next {
-                    Some(e) => cur = e,
-                    None => break,
+            let mut cur = first;
+            while cur != start {
+                let slot = &mut links[cur as usize];
+                if slot[0] == CONTOUR_EMPTY {
+                    break;
                 }
+                let [a, b] = *slot;
+                *slot = [CONTOUR_EMPTY, CONTOUR_EMPTY];
+                outline.push(crossing(cur));
+                let next = if a != prev { a } else { b };
+                if next == CONTOUR_EMPTY {
+                    break;
+                }
+                prev = cur;
+                cur = next;
             }
             if outline.len() >= 3 {
                 loops.push(outline);
@@ -822,8 +974,6 @@ impl Field {
     }
 }
 
-/// Returns one round of Chaikin corner cutting of the closed polygon
-/// `points`, which doubles its vertices and rounds its corners.
 fn chaikin(points: &[[f32; 2]]) -> Vec<[f32; 2]> {
     let n = points.len();
     let mut out = Vec::with_capacity(n * 2);
@@ -853,6 +1003,8 @@ pub struct Scene<'a> {
     pub theme: &'a Theme,
     /// Interface scale; label text is drawn this many times its base size.
     pub text_scale: f32,
+    /// When set alongside an active highlight, hides unrelated nodes and edges.
+    pub focus_mode: bool,
 }
 
 /// Returns the screen radius, in pixels, of a node drawn at `zoom`.
@@ -875,31 +1027,41 @@ pub fn hit_test(
     canvas: &Bounds<Pixels>,
     pos: Point<Pixels>,
 ) -> Option<usize> {
-    let reach = node_radius(camera.zoom) + 5.0;
-    let (mx, my) = (f32::from(pos.x), f32::from(pos.y));
+    hit_test_matching(graph, camera, canvas, pos, |_| true)
+}
+
+/// Like [`hit_test`], considering only nodes for which `accept` returns `true`.
+pub fn hit_test_matching(
+    graph: &Graph,
+    camera: &Camera,
+    canvas: &Bounds<Pixels>,
+    pos: Point<Pixels>,
+    mut accept: impl FnMut(usize) -> bool,
+) -> Option<usize> {
+    let world = camera.to_world(pos, canvas);
+    let reach = (node_radius(camera.zoom) + 5.0) / camera.zoom;
+    let reach_sq = reach * reach;
     let mut best: Option<(f32, usize)> = None;
     for (ix, node) in graph.nodes.iter().enumerate() {
-        let s = camera.to_screen(node.pos, canvas);
-        let d2 = (s[0] - mx).powi(2) + (s[1] - my).powi(2);
-        if d2 <= reach * reach && best.is_none_or(|(b, _)| d2 < b) {
+        if !accept(ix) {
+            continue;
+        }
+        let d2 = dist_sq(node.pos, world);
+        if d2 <= reach_sq && best.is_none_or(|(b, _)| d2 < b) {
             best = Some((d2, ix));
         }
     }
     best.map(|(_, ix)| ix)
 }
 
-/// A fill path builder using the non-zero rule, so overlapping shapes with
-/// the same winding merge instead of cancelling out.
+// Non-zero winding lets overlapping same-winding shapes merge instead of cancelling.
 fn union_builder() -> PathBuilder {
     PathBuilder::fill().with_style(PathStyle::Fill(FillOptions {
         fill_rule: FillRule::NonZero,
     }))
 }
 
-/// Line segments and arrowheads that share a style, collected into one path.
-///
-/// Segments are emitted as thin rectangles rather than stroked, which keeps
-/// building the path cheap when there are thousands of edges.
+// Segments are emitted as filled quads rather than stroked to keep path tessellation cheap.
 struct EdgeBatch {
     path: PathBuilder,
     half_width: f32,
@@ -907,7 +1069,6 @@ struct EdgeBatch {
 }
 
 impl EdgeBatch {
-    /// Returns an empty batch whose segments are `width` pixels wide.
     fn new(width: f32) -> Self {
         Self {
             path: union_builder(),
@@ -916,8 +1077,6 @@ impl EdgeBatch {
         }
     }
 
-    /// Adds a straight segment from `a` to `b`. Segments shorter than half
-    /// a pixel are dropped, since they would be invisible.
     fn segment(&mut self, a: [f32; 2], b: [f32; 2]) {
         let (dir, len) = direction(a, b);
         if len < 0.5 {
@@ -932,8 +1091,6 @@ impl EdgeBatch {
         self.empty = false;
     }
 
-    /// Adds a filled arrowhead `len` pixels long, pointing along the unit
-    /// vector `dir` and ending at `tip`.
     fn arrowhead(&mut self, tip: [f32; 2], dir: [f32; 2], len: f32) {
         let (dx, dy) = (dir[0], dir[1]);
         let w = len * 0.45;
@@ -947,7 +1104,6 @@ impl EdgeBatch {
         self.empty = false;
     }
 
-    /// Paints everything added so far in `color`.
     fn paint(self, color: Hsla, window: &mut Window) {
         if !self.empty
             && let Ok(path) = self.path.build()
@@ -957,8 +1113,6 @@ impl EdgeBatch {
     }
 }
 
-/// Returns the unit vector from `a` to `b` and the distance between them.
-/// Points closer than `1e-3` give a zero vector and zero length.
 fn direction(a: [f32; 2], b: [f32; 2]) -> ([f32; 2], f32) {
     let (dx, dy) = (b[0] - a[0], b[1] - a[1]);
     let len = (dx * dx + dy * dy).sqrt();
@@ -969,17 +1123,17 @@ fn direction(a: [f32; 2], b: [f32; 2]) -> ([f32; 2], f32) {
     }
 }
 
-/// Returns whether the segment from `a` to `b` may intersect `view`, given
-/// as `[left, top, right, bottom]`.
-///
-/// This tests the segment's bounding box, so it can return `true` for a
-/// diagonal segment that passes just outside a corner. That only costs an
-/// invisible draw.
+#[inline]
 fn segment_visible(a: [f32; 2], b: [f32; 2], view: &[f32; 4]) -> bool {
     a[0].max(b[0]) >= view[0]
         && a[0].min(b[0]) <= view[2]
         && a[1].max(b[1]) >= view[1]
         && a[1].min(b[1]) <= view[3]
+}
+
+#[inline]
+fn rects_overlap(a: &[f32; 4], b: &[f32; 4]) -> bool {
+    a[0] < b[2] && a[2] > b[0] && a[1] < b[3] && a[3] > b[1]
 }
 
 /// Above this many visible nodes, unhighlighted nodes are drawn as one path.
@@ -1021,9 +1175,9 @@ fn paint_inner(canvas: Bounds<Pixels>, scene: &Scene, window: &mut Window, cx: &
         regions,
         theme,
         text_scale,
+        focus_mode,
     } = *scene;
-    // Nodes just outside the canvas still get their edges and labels drawn,
-    // so nothing pops in at the edge while panning.
+    // Keep a margin outside the canvas so edges and labels do not pop in while panning.
     let pad = 40.0;
     let view = [
         f32::from(canvas.origin.x) - pad,
@@ -1031,42 +1185,45 @@ fn paint_inner(canvas: Bounds<Pixels>, scene: &Scene, window: &mut Window, cx: &
         f32::from(canvas.origin.x + canvas.size.width) + pad,
         f32::from(canvas.origin.y + canvas.size.height) + pad,
     ];
+    let proj = Projection::new(camera, &canvas);
     let r = node_radius(camera.zoom);
-    let screen: Vec<[f32; 2]> = graph
-        .nodes
-        .iter()
-        .map(|n| camera.to_screen(n.pos, &canvas))
-        .collect();
+    let screen: Vec<[f32; 2]> = graph.nodes.iter().map(|n| proj.map(n.pos)).collect();
     let in_view =
         |p: [f32; 2]| p[0] >= view[0] && p[0] <= view[2] && p[1] >= view[1] && p[1] <= view[3];
 
-    let active = hl.active();
+    let active = hl.dimming;
+    let hide_unrelated = active && focus_mode;
     if let Some(regions) = regions {
-        paint_regions(regions, camera, &canvas, &view, active, theme, window);
+        paint_regions(regions, proj, &view, active, hide_unrelated, theme, window);
     }
 
     let mut dim = EdgeBatch::new(1.0);
     let mut premise = EdgeBatch::new(1.8);
     let mut consequence = EdgeBatch::new(1.8);
     let mut path = EdgeBatch::new(2.6);
+    let mut matched = EdgeBatch::new(1.8);
     let head = (r * 1.4).clamp(5.0, 10.0);
 
     // Arrowheads on unhighlighted edges are noise once nodes are small.
     let dim_heads = r >= 4.5;
     for (ci, chain) in graph.chains.iter().enumerate() {
         let role = hl.chains[ci];
+        if hide_unrelated && role == Role::None {
+            continue;
+        }
         let with_head = dim_heads || role != Role::None;
         let batch = match role {
             Role::Premise => &mut premise,
             Role::Consequence => &mut consequence,
             Role::Path => &mut path,
+            Role::SearchMatch => &mut matched,
             _ => &mut dim,
         };
         let target = screen[chain.conclusion];
         let (start, from_junction) = if chain.premises.len() == 1 {
             (screen[chain.premises[0]], false)
         } else {
-            let junction = camera.to_screen(chain.junction, &canvas);
+            let junction = proj.map(chain.junction);
             for &p in &chain.premises {
                 let source = screen[p];
                 if !segment_visible(source, junction, &view) {
@@ -1107,13 +1264,17 @@ fn paint_inner(canvas: Bounds<Pixels>, scene: &Scene, window: &mut Window, cx: &
         with_alpha(theme.edge, 0.65)
     };
     dim.paint(dim_color, window);
+    matched.paint(with_alpha(theme.matched, 0.85), window);
     premise.paint(with_alpha(theme.premise, 0.9), window);
     consequence.paint(with_alpha(theme.consequence, 0.9), window);
     path.paint(with_alpha(theme.accent, 0.95), window);
 
-    let visible = screen.iter().filter(|&&s| in_view(s)).count();
-    // Thousands of quads are slow to submit, so in dense views the plain
-    // nodes go into a single path instead.
+    let visible = screen
+        .iter()
+        .enumerate()
+        .filter(|&(ix, &s)| in_view(s) && (!hide_unrelated || hl.nodes[ix] != Role::None))
+        .count();
+    // Batch plain nodes into one path in dense views to avoid submitting thousands of quads.
     let batch_plain = visible > NODE_BATCH_LIMIT;
     let plain_color = if active {
         with_alpha(theme.node_dim, 0.9)
@@ -1129,6 +1290,8 @@ fn paint_inner(canvas: Bounds<Pixels>, scene: &Scene, window: &mut Window, cx: &
         }
         if hl.nodes[ix] != Role::None || hovered == Some(ix) {
             emphasized.push(ix);
+        } else if hide_unrelated {
+            continue;
         } else if batch_plain {
             octagon(&mut plain, s, r);
             has_plain = true;
@@ -1139,19 +1302,19 @@ fn paint_inner(canvas: Bounds<Pixels>, scene: &Scene, window: &mut Window, cx: &
     if has_plain && let Ok(path) = plain.build() {
         window.paint_path(path, plain_color);
     }
-    // Paint the selected and hovered nodes last so they end up on top.
+    // Paint selected and hovered nodes last so they stay on top.
     emphasized.sort_by_key(|&ix| hl.nodes[ix] == Role::Selected || hovered == Some(ix));
-    let ring_color = with_alpha(theme.text, 1.0);
     for ix in emphasized {
         let (fill, rr) = match hl.nodes[ix] {
-            Role::Selected => (with_alpha(theme.selected, 1.0), r * 1.6),
-            Role::Premise => (with_alpha(theme.premise, 1.0), r * 1.15),
-            Role::Consequence => (with_alpha(theme.consequence, 1.0), r * 1.15),
-            Role::Path => (with_alpha(theme.accent, 1.0), r * 1.35),
+            Role::Selected => (theme.selected, r * 1.6),
+            Role::Premise => (theme.premise, r * 1.15),
+            Role::Consequence => (theme.consequence, r * 1.15),
+            Role::Path => (theme.accent, r * 1.35),
+            Role::SearchMatch => (theme.matched, r * 1.25),
             Role::None => (plain_color, r),
         };
         let ring = hovered == Some(ix) || hl.nodes[ix] == Role::Selected;
-        paint_node(window, screen[ix], rr, fill, ring.then_some(ring_color));
+        paint_node(window, screen[ix], rr, fill, ring.then_some(theme.text));
     }
 
     let label_limit = if active {
@@ -1159,55 +1322,59 @@ fn paint_inner(canvas: Bounds<Pixels>, scene: &Scene, window: &mut Window, cx: &
     } else {
         LABEL_ALL_LIMIT
     };
-    let label_dim = visible <= label_limit;
+    let label_dim = !hide_unrelated && visible <= label_limit;
     let font = window.text_style().font();
     let font_size = px(12.0 * text_scale);
     let line_height = px(16.0 * text_scale);
     let mut order: Vec<usize> = Vec::new();
-    order.extend(hl.selected);
-    order.extend(hovered);
-    order.extend(
-        (0..graph.nodes.len()).filter(|&ix| !matches!(hl.nodes[ix], Role::None | Role::Selected)),
-    );
+    if let Some(sel) = hl.selected
+        && in_view(screen[sel])
+    {
+        order.push(sel);
+    }
+    if let Some(hov) = hovered
+        && hovered != hl.selected
+        && in_view(screen[hov])
+    {
+        order.push(hov);
+    }
+    order.extend((0..graph.nodes.len()).filter(|&ix| {
+        in_view(screen[ix])
+            && hovered != Some(ix)
+            && !matches!(hl.nodes[ix], Role::None | Role::Selected)
+    }));
     if label_dim {
-        order.extend((0..graph.nodes.len()).filter(|&ix| hl.nodes[ix] == Role::None));
+        order.extend((0..graph.nodes.len()).filter(|&ix| {
+            in_view(screen[ix]) && hovered != Some(ix) && hl.nodes[ix] == Role::None
+        }));
     }
 
-    let mut drawn = vec![false; graph.nodes.len()];
     let mut occupied: Vec<[f32; 4]> = Vec::new();
-    // The selected and hovered labels are drawn after the region labels but
-    // must win any overlap, so reserve their space first.
-    let pinned_rects: Vec<[f32; 4]> = hl
-        .selected
-        .into_iter()
-        .chain(hovered)
-        .filter(|&ix| in_view(screen[ix]))
-        .map(|ix| {
-            let rr = if hl.nodes[ix] == Role::Selected {
-                r * 1.6
-            } else {
-                r
-            };
-            let x = screen[ix][0] + rr + 5.0;
-            let y = screen[ix][1] - f32::from(line_height) / 2.0;
-            let w = (graph.nodes[ix].name.chars().count().min(LABEL_MAX_CHARS)) as f32
-                * 7.5
-                * text_scale;
-            [x - 3.0, y, x + w + 3.0, y + f32::from(line_height)]
-        })
-        .collect();
-    occupied.extend(pinned_rects.iter().copied());
-    // Region titles name the clusters when zoomed out. Once every node is
-    // labeled, the titles would only add clutter, so they give way, as the
-    // region labels in LearnHarness fade as node labels appear.
+    // Reserve estimated rects for selected/hovered labels so region titles yield to them.
+    for ix in hl.selected.into_iter().chain(hovered) {
+        if !in_view(screen[ix]) {
+            continue;
+        }
+        let rr = if hl.nodes[ix] == Role::Selected {
+            r * 1.6
+        } else {
+            r
+        };
+        let x = screen[ix][0] + rr + 5.0;
+        let y = screen[ix][1] - f32::from(line_height) / 2.0;
+        let w = graph.nodes[ix].name.chars().count().min(LABEL_MAX_CHARS) as f32 * 7.5 * text_scale;
+        occupied.push([x - 3.0, y, x + w + 3.0, y + f32::from(line_height)]);
+    }
+    let pinned_count = occupied.len();
+    // Hide region titles once zoomed in enough to label individual nodes.
     if let Some(regions) = regions
         && !label_dim
     {
         paint_region_labels(
             regions,
             graph,
-            camera,
-            &canvas,
+            proj,
+            &view,
             active,
             theme,
             text_scale,
@@ -1216,15 +1383,15 @@ fn paint_inner(canvas: Bounds<Pixels>, scene: &Scene, window: &mut Window, cx: &
             cx,
         );
     }
-    // The reservations were estimates; the real rects are added as the
-    // pinned labels are drawn.
-    occupied.retain(|o| !pinned_rects.contains(o));
+    // Drop the estimates; exact rects are inserted as pinned labels are shaped.
+    occupied.drain(..pinned_count);
+
     let mut focus_labels = 0usize;
+    let label_plate = with_alpha(theme.label_plate, 0.9);
+    let transparent = with_alpha(theme.label_plate, 0.0);
+    let label_color_dim = with_alpha(theme.label_dim, 0.8);
+    let label_color_plain = with_alpha(theme.label, 0.95);
     for ix in order {
-        if drawn[ix] || !in_view(screen[ix]) {
-            continue;
-        }
-        drawn[ix] = true;
         let role = hl.nodes[ix];
         let pinned = role == Role::Selected || hovered == Some(ix);
         let emphasized = pinned || role != Role::None;
@@ -1236,19 +1403,13 @@ fn paint_inner(canvas: Bounds<Pixels>, scene: &Scene, window: &mut Window, cx: &
         }
 
         let name = &graph.nodes[ix].name;
-        let label: String = if name.chars().count() > LABEL_MAX_CHARS {
-            let mut s: String = name.chars().take(LABEL_MAX_CHARS - 3).collect();
-            s.push_str("...");
-            s
-        } else {
-            name.clone()
-        };
+        let label = truncate_label(name);
         let color = if emphasized {
-            with_alpha(theme.text, 1.0)
+            theme.text
         } else if active {
-            with_alpha(theme.label_dim, 0.8)
+            label_color_dim
         } else {
-            with_alpha(theme.label, 0.95)
+            label_color_plain
         };
         let run = TextRun {
             len: label.len(),
@@ -1270,10 +1431,7 @@ fn paint_inner(canvas: Bounds<Pixels>, scene: &Scene, window: &mut Window, cx: &
             x + f32::from(shaped.width) + 3.0,
             y + f32::from(line_height),
         ];
-        let overlaps = occupied
-            .iter()
-            .any(|o| rect[0] < o[2] && rect[2] > o[0] && rect[1] < o[3] && rect[3] > o[1]);
-        if overlaps && !pinned {
+        if !pinned && occupied.iter().any(|o| rects_overlap(&rect, o)) {
             continue;
         }
         occupied.push(rect);
@@ -1287,9 +1445,9 @@ fn paint_inner(canvas: Bounds<Pixels>, scene: &Scene, window: &mut Window, cx: &
             window.paint_quad(quad(
                 bg,
                 px(4.0),
-                with_alpha(theme.label_plate, 0.9),
+                label_plate,
                 px(0.0),
-                with_alpha(theme.label_plate, 0.0),
+                transparent,
                 BorderStyle::Solid,
             ));
         }
@@ -1297,8 +1455,20 @@ fn paint_inner(canvas: Bounds<Pixels>, scene: &Scene, window: &mut Window, cx: &
     }
 }
 
-/// Paints one node as a circle of radius `r` centered on `center`, with a
-/// 2 pixel outline in `ring` if given.
+fn truncate_label(name: &str) -> String {
+    if name.len() <= LABEL_MAX_CHARS || name.chars().count() <= LABEL_MAX_CHARS {
+        return name.to_string();
+    }
+    let cut = name
+        .char_indices()
+        .nth(LABEL_MAX_CHARS - 3)
+        .map_or(name.len(), |(i, _)| i);
+    let mut s = String::with_capacity(cut + 3);
+    s.push_str(&name[..cut]);
+    s.push_str("...");
+    s
+}
+
 fn paint_node(window: &mut Window, center: [f32; 2], r: f32, fill: Hsla, ring: Option<Hsla>) {
     let bounds = Bounds {
         origin: point(px(center[0] - r), px(center[1] - r)),
@@ -1318,93 +1488,101 @@ fn paint_node(window: &mut Window, center: [f32; 2], r: f32, fill: Hsla, ring: O
     ));
 }
 
-/// Paints each region in `regions` as a blob in its chat's color: a faint
-/// halo, a translucent body and a thin rim along the body's edge.
-///
-/// The body's alpha is near LearnHarness's 0.2 region opacity. While
-/// `active` (something is selected), regions fade back so the highlight
-/// stands out.
 fn paint_regions(
     regions: &Regions,
-    camera: Camera,
-    canvas: &Bounds<Pixels>,
+    proj: Projection,
     view: &[f32; 4],
     active: bool,
+    hide_unrelated: bool,
     theme: &Theme,
     window: &mut Window,
 ) {
-    let fade = if active { 0.35 } else { 1.0 };
+    let fade = if hide_unrelated {
+        0.15
+    } else if active {
+        0.35
+    } else {
+        1.0
+    };
     let (halo_alpha, body_alpha, rim_alpha) = if theme.dark {
         (0.07, 0.16, 0.45)
     } else {
         (0.08, 0.17, 0.5)
     };
+    let even_odd = || {
+        PathBuilder::fill().with_style(PathStyle::Fill(FillOptions {
+            fill_rule: FillRule::EvenOdd,
+        }))
+    };
+    let mut pts: Vec<Point<Pixels>> = Vec::new();
+    let mut ends: Vec<usize> = Vec::new();
     for region in &regions.regions {
         let (min, max) = region.bounds;
-        let (a, b) = (camera.to_screen(min, canvas), camera.to_screen(max, canvas));
+        let (a, b) = (proj.map(min), proj.map(max));
         if b[0] < view[0] || a[0] > view[2] || b[1] < view[1] || a[1] > view[3] {
             continue;
         }
         let color = theme.region_fill(region.hue);
-        let with = |alpha: f32| {
-            let mut c = color;
-            c.a = alpha * fade;
-            c
-        };
-        // Outlines are traced finely enough for close zoom. Zoomed out,
-        // many points land within a pixel of each other, so points closer
-        // than 1.5 pixels to the last one kept are skipped; this bounds the
-        // tessellation work by the blob's size on screen.
-        let outline = |builder: &mut PathBuilder, loops: &[Vec<[f32; 2]>]| {
-            for l in loops {
-                let mut last = camera.to_screen(l[0], canvas);
-                builder.move_to(point(px(last[0]), px(last[1])));
-                for &p in &l[1..] {
-                    let s = camera.to_screen(p, canvas);
-                    if (s[0] - last[0]).abs() + (s[1] - last[1]).abs() >= 1.5 {
-                        builder.line_to(point(px(s[0]), px(s[1])));
-                        last = s;
+        let project_loops =
+            |loops: &[Vec<[f32; 2]>], pts: &mut Vec<Point<Pixels>>, ends: &mut Vec<usize>| {
+                pts.clear();
+                ends.clear();
+                for l in loops {
+                    if l.is_empty() {
+                        continue;
                     }
+                    let mut last = proj.map(l[0]);
+                    pts.push(point(px(last[0]), px(last[1])));
+                    // Skip vertices within 1.5 px of the last kept one to bound tessellation work.
+                    for &p in &l[1..] {
+                        let s = proj.map(p);
+                        if (s[0] - last[0]).abs() + (s[1] - last[1]).abs() >= 1.5 {
+                            pts.push(point(px(s[0]), px(s[1])));
+                            last = s;
+                        }
+                    }
+                    ends.push(pts.len());
+                }
+            };
+        let emit = |builder: &mut PathBuilder, pts: &[Point<Pixels>], ends: &[usize]| {
+            let mut start = 0;
+            for &end in ends {
+                builder.move_to(pts[start]);
+                for &p in &pts[start + 1..end] {
+                    builder.line_to(p);
                 }
                 builder.close();
+                start = end;
             }
         };
-        let even_odd = || {
-            PathBuilder::fill().with_style(PathStyle::Fill(FillOptions {
-                fill_rule: FillRule::EvenOdd,
-            }))
-        };
+
+        project_loops(&region.halo, &mut pts, &mut ends);
         let mut halo = even_odd();
-        outline(&mut halo, &region.halo);
+        emit(&mut halo, &pts, &ends);
         if let Ok(path) = halo.build() {
-            window.paint_path(path, with(halo_alpha));
+            window.paint_path(path, with_alpha(color, halo_alpha * fade));
         }
+
+        project_loops(&region.body, &mut pts, &mut ends);
         let mut body = even_odd();
-        outline(&mut body, &region.body);
+        emit(&mut body, &pts, &ends);
         if let Ok(path) = body.build() {
-            window.paint_path(path, with(body_alpha));
+            window.paint_path(path, with_alpha(color, body_alpha * fade));
         }
         let mut rim = PathBuilder::stroke(px(1.25));
-        outline(&mut rim, &region.body);
+        emit(&mut rim, &pts, &ends);
         if let Ok(path) = rim.build() {
-            window.paint_path(path, with(rim_alpha));
+            window.paint_path(path, with_alpha(color, rim_alpha * fade));
         }
     }
 }
 
-/// Paints each region's chat title at its centroid, in the region's label
-/// color, skipping titles that would overlap a rect in `occupied` and adding
-/// the drawn ones to it.
-///
-/// Titles are wrapped to at most three lines of 220 pixels (at a scale of
-/// 1), the last line
-/// ending in an ellipsis if the title does not fit, as LearnHarness does.
 #[allow(clippy::too_many_arguments)]
 fn paint_region_labels(
     regions: &Regions,
     graph: &Graph,
-    camera: Camera,
-    canvas: &Bounds<Pixels>,
+    proj: Projection,
+    view: &[f32; 4],
     active: bool,
     theme: &Theme,
     text_scale: f32,
@@ -1413,26 +1591,33 @@ fn paint_region_labels(
     cx: &mut App,
 ) {
     const MAX_WIDTH: f32 = 220.0;
-    let max_width = MAX_WIDTH * text_scale;
     const MAX_LINES: usize = 3;
+    let max_width = MAX_WIDTH * text_scale;
     let font_size = px(13.0 * text_scale);
     let line_height = 17.0 * text_scale;
     let mut font = window.text_style().font();
     font.weight = gpui::FontWeight::SEMIBOLD;
     let alpha = if active { 0.4 } else { 0.85 };
     for region in &regions.regions {
-        if region.extent * camera.zoom < REGION_LABEL_MIN_EXTENT {
+        if region.extent * proj.zoom < REGION_LABEL_MIN_EXTENT {
             continue;
         }
         let Some(title) = graph.chats[region.chat].title.as_deref() else {
-            // LearnHarness leaves a region unlabeled when its chat is gone,
-            // rather than guessing a name.
+            // Match LearnHarness: leave regions unlabeled when the chat file is missing.
             continue;
         };
-        let center = camera.to_screen(region.center, canvas);
-        let mut color = theme.region_label(region.hue);
-        color.a = alpha;
-        let measure = |text: &str, window: &mut Window| -> f32 {
+        let center = proj.map(region.center);
+        let half_w = max_width * 0.5 + 4.0;
+        let half_h = line_height * MAX_LINES as f32 * 0.5;
+        if center[0] + half_w < view[0]
+            || center[0] - half_w > view[2]
+            || center[1] + half_h < view[1]
+            || center[1] - half_h > view[3]
+        {
+            continue;
+        }
+        let color = with_alpha(theme.region_label(region.hue), alpha);
+        let shape = |text: &str, window: &mut Window| -> ShapedLine {
             let run = TextRun {
                 len: text.len(),
                 font: font.clone(),
@@ -1441,45 +1626,33 @@ fn paint_region_labels(
                 underline: None,
                 strikethrough: None,
             };
-            f32::from(
-                window
-                    .text_system()
-                    .shape_line(text.to_string().into(), font_size, &[run], None)
-                    .width,
-            )
+            window
+                .text_system()
+                .shape_line(text.to_string().into(), font_size, &[run], None)
         };
-        let lines = wrap_label(title, max_width, MAX_LINES, |t| measure(t, window));
-        let widest = lines.iter().map(|l| measure(l, window)).fold(0.0, f32::max);
-        let height = line_height * lines.len() as f32;
+        let lines = wrap_label(title, max_width, MAX_LINES, |t| {
+            f32::from(shape(t, window).width)
+        });
+        let shaped: Vec<ShapedLine> = lines.iter().map(|l| shape(l, window)).collect();
+        let widest = shaped
+            .iter()
+            .map(|s| f32::from(s.width))
+            .fold(0.0, f32::max);
+        let height = line_height * shaped.len() as f32;
         let rect = [
             center[0] - widest / 2.0 - 4.0,
             center[1] - height / 2.0,
             center[0] + widest / 2.0 + 4.0,
             center[1] + height / 2.0,
         ];
-        if occupied
-            .iter()
-            .any(|o| rect[0] < o[2] && rect[2] > o[0] && rect[1] < o[3] && rect[3] > o[1])
-        {
+        if occupied.iter().any(|o| rects_overlap(&rect, o)) {
             continue;
         }
         occupied.push(rect);
-        for (i, line) in lines.iter().enumerate() {
-            let run = TextRun {
-                len: line.len(),
-                font: font.clone(),
-                color,
-                background_color: None,
-                underline: None,
-                strikethrough: None,
-            };
-            let shaped =
-                window
-                    .text_system()
-                    .shape_line(line.clone().into(), font_size, &[run], None);
-            let x = center[0] - f32::from(shaped.width) / 2.0;
+        for (i, line) in shaped.iter().enumerate() {
+            let x = center[0] - f32::from(line.width) / 2.0;
             let y = rect[1] + i as f32 * line_height;
-            let _ = shaped.paint(
+            let _ = line.paint(
                 point(px(x), px(y)),
                 px(line_height),
                 TextAlign::Left,
@@ -1575,7 +1748,10 @@ mod tests {
         // disc leaves it a disc. The grid is sigma / 3 fine.
         let expected = sigma * (2.0 * 2.0f32.ln()).sqrt();
         for p in &body[0] {
-            assert!((dist(*p, [0.0, 0.0]) - expected).abs() < 2.0, "{p:?}");
+            assert!(
+                (dist_sq(*p, [0.0, 0.0]).sqrt() - expected).abs() < 2.0,
+                "{p:?}"
+            );
         }
     }
 
@@ -1615,5 +1791,13 @@ mod tests {
                 .all(|p| (0.0..=4.0).contains(&p[0]) && (0.0..=4.0).contains(&p[1]))
         );
         assert!(!cut.contains(&[0.0, 0.0]));
+    }
+
+    #[test]
+    fn point_in_polygon_classifies_inside_and_outside() {
+        let square = [[0.0, 0.0], [10.0, 0.0], [10.0, 10.0], [0.0, 10.0]];
+        assert!(point_in_polygon([5.0, 5.0], &square));
+        assert!(!point_in_polygon([15.0, 5.0], &square));
+        assert!(!point_in_polygon([-1.0, 5.0], &square));
     }
 }
