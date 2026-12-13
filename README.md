@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="assets/icon.svg" width="96" height="96" alt="chainview logo">
+</p>
+
 # chainview
 
 > [!WARNING]
@@ -21,6 +25,23 @@ Built for looking things up fast, for example during an open-book exam:
   Markdown ready to paste into an answer.
 
 ## Install
+
+### With Cargo (from git)
+
+`chainview` requires the pinned nightly toolchain in `rust-toolchain.toml` (`gpui` uses unstable `std` items). Install the toolchain once, then install directly from GitHub:
+
+```sh
+rustup toolchain install nightly-2026-11-11
+cargo +nightly-2026-11-11 install --git https://github.com/HollowNumber/chainview --locked
+```
+
+On Linux, register the bundled SVG icon and `.desktop` launcher entry so app launchers and Wayland/X11 docks show the icon:
+
+```sh
+chainview --install-desktop
+```
+
+### Prebuilt archive
 
 Download the archive for x86_64 Linux from the
 [releases page](https://github.com/HollowNumber/chainview/releases), unpack

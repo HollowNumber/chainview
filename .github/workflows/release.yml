@@ -85,6 +85,7 @@ jobs:
           mkdir -p "dist/$name"
           cp "target/${{ matrix.target }}/release/chainview" "dist/$name/"
           cp README.md "dist/$name/"
+          cp assets/icon.svg "dist/$name/chainview.svg"
           cp assets/fonts/OFL.txt "dist/$name/OFL-CMU-Serif.txt"
           for f in LICENSE*; do if [ -e "$f" ]; then cp "$f" "dist/$name/"; fi; done
           tar -C dist -czf "dist/$name.tar.gz" "$name"

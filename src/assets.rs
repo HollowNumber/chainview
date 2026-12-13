@@ -20,6 +20,9 @@ pub const TITLE_FONT: &[u8] = include_bytes!("../assets/fonts/cmunbx.ttf");
 /// The family name [`TITLE_FONT`] registers under.
 pub const TITLE_FONT_FAMILY: &str = "CMU Serif";
 
+/// Application icon SVG, also written by `chainview --install-desktop`.
+pub const APP_ICON: &str = include_str!("../assets/icon.svg");
+
 /// A line icon drawn on a 24x24 grid.
 ///
 /// Icons are stroked outlines rendered as a mask, so they take the text color

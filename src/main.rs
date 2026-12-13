@@ -2,13 +2,15 @@
 //! and search statistics without opening a window.
 
 use std::borrow::Cow;
+use std::fs;
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::time::{Duration, Instant};
 
+use anyhow::{Context as _, Result, anyhow};
 use gpui::{App, AppContext as _, Bounds, TitlebarOptions, WindowBounds, WindowOptions, px, size};
 
-use chainview::assets::{Assets, TITLE_FONT};
+use chainview::assets::{APP_ICON, Assets, TITLE_FONT};
 use chainview::data::{self, Graph};
 use chainview::graph_view::Regions;
 use chainview::search::SearchIndex;
@@ -16,18 +18,22 @@ use chainview::ui::Fonts;
 use chainview::viewer::Viewer;
 
 const USAGE: &str = "\
-usage: chainview [--check | --dump] [PATH]
+usage: chainview [--check | --dump | --install-desktop | --uninstall-desktop] [PATH]
 
 PATH may be the LearnHarness `graph` directory, its parent data directory,
 or a directory containing `data/graph`. Without PATH, LH_DATA_DIR and the
 desktop app's user-data directory are searched.
 
-  --check   load the graph, print statistics and search timings, then exit
-  --dump    write the entire graph as a standalone Markdown reference and exit";
+  --check              load the graph, print statistics and search timings, then exit
+  --dump               write the entire graph as a standalone Markdown reference and exit
+  --install-desktop    install the SVG icon and .desktop entry into ~/.local/share
+  --uninstall-desktop  remove the installed SVG icon and .desktop entry";
 
 fn main() -> ExitCode {
     let mut check = false;
     let mut dump = false;
+    let mut install_desktop = false;
+    let mut uninstall_desktop = false;
     let mut path: Option<PathBuf> = None;
     for arg in std::env::args_os().skip(1) {
         match arg.to_str() {
@@ -37,12 +43,33 @@ fn main() -> ExitCode {
             }
             Some("--check") => check = true,
             Some("--dump") => dump = true,
+            Some("--install-desktop") => install_desktop = true,
+            Some("--uninstall-desktop") => uninstall_desktop = true,
             _ if path.is_none() => path = Some(PathBuf::from(arg)),
             _ => {
                 eprintln!("{USAGE}");
                 return ExitCode::FAILURE;
             }
         }
+    }
+
+    if install_desktop {
+        return match run_install_desktop() {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(e) => {
+                eprintln!("chainview: {e:#}");
+                ExitCode::FAILURE
+            }
+        };
+    }
+    if uninstall_desktop {
+        return match run_uninstall_desktop() {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(e) => {
+                eprintln!("chainview: {e:#}");
+                ExitCode::FAILURE
+            }
+        };
     }
 
     let dir = match data::resolve_dir(path.as_deref()) {
@@ -197,4 +224,65 @@ fn run_check(graph: &Graph, load_time: Duration) {
         total / probes.len() as f64,
         worst
     );
+}
+
+fn desktop_paths() -> Result<(PathBuf, PathBuf)> {
+    let data = std::env::var_os("XDG_DATA_HOME")
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local").join("share")))
+        .ok_or_else(|| anyhow!("could not determine XDG_DATA_HOME or HOME"))?;
+    let icon = data
+        .join("icons")
+        .join("hicolor")
+        .join("scalable")
+        .join("apps")
+        .join("chainview.svg");
+    let desktop = data.join("applications").join("chainview.desktop");
+    Ok((icon, desktop))
+}
+
+fn run_install_desktop() -> Result<()> {
+    let (icon_path, desktop_path) = desktop_paths()?;
+    let exe = std::env::current_exe().context("locating chainview executable")?;
+    let exe = exe.to_string_lossy();
+    let exec = if exe.contains(char::is_whitespace) {
+        format!("\"{exe}\" %f")
+    } else {
+        format!("{exe} %f")
+    };
+    let entry = format!(
+        "[Desktop Entry]\n\
+         Type=Application\n\
+         Name=chainview\n\
+         Comment=Offline, read-only viewer for LearnHarness knowledge graphs\n\
+         Exec={exec}\n\
+         Icon=chainview\n\
+         Terminal=false\n\
+         Categories=Education;Utility;\n\
+         StartupWMClass=chainview\n"
+    );
+    if let Some(dir) = icon_path.parent() {
+        fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
+    }
+    if let Some(dir) = desktop_path.parent() {
+        fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
+    }
+    fs::write(&icon_path, APP_ICON).with_context(|| format!("writing {}", icon_path.display()))?;
+    fs::write(&desktop_path, entry)
+        .with_context(|| format!("writing {}", desktop_path.display()))?;
+    println!("installed icon:    {}", icon_path.display());
+    println!("installed desktop: {}", desktop_path.display());
+    Ok(())
+}
+
+fn run_uninstall_desktop() -> Result<()> {
+    let (icon_path, desktop_path) = desktop_paths()?;
+    for path in [&icon_path, &desktop_path] {
+        match fs::remove_file(path) {
+            Ok(()) => println!("removed {}", path.display()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e).with_context(|| format!("removing {}", path.display())),
+        }
+    }
+    Ok(())
 }
